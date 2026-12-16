@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 
@@ -675,8 +676,10 @@ def load_config(path):
     return config
 
 
-def orca(*args):
-    command = "/Applications/Orca.app/Contents/Resources/bin/orca"
+DEFAULT_CLI = "/Applications/Orca.app/Contents/Resources/bin/orca"
+
+
+def orca(*args, command=DEFAULT_CLI):
     try:
         p = subprocess.run(
             [command, *args, "--json", "--environment", "local"],
@@ -706,6 +709,9 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--orca-cli", default=DEFAULT_CLI)
+    parser.add_argument("--orca-dir", type=Path)
+    parser.add_argument("--state-dir", type=Path)
     args = parser.parse_args()
     try:
         config = load_config(args.config)
@@ -715,10 +721,10 @@ def main():
     home = Path.home()
     try:
         return tick(
-            home / "Library/Application Support/Orca",
-            home / ".local/state/cache-keeper",
+            args.orca_dir or home / "Library/Application Support/Orca",
+            args.state_dir or home / ".local/state/cache-keeper",
             config,
-            orca,
+            partial(orca, command=args.orca_cli),
             lambda: time.time_ns() // 1000000,
         )
     except BlockingIOError:

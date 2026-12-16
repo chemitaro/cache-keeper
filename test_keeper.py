@@ -1,8 +1,13 @@
+import io
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import keeper as k
 
@@ -505,6 +510,7 @@ class Tick(TickFixture):
         p = subprocess.run(
             [sys.executable, "-B", k.__file__, "--config", str(config)],
             capture_output=True,
+            env={"HOME": str(self.root / "isolated")},
         )
         self.assertEqual(p.returncode, 64)
         self.assertNotIn(b"SECRET", p.stderr + p.stdout)
@@ -986,3 +992,131 @@ class Compatibility(TickFixture):
                 send_c=55,
             ),
         )
+
+
+class Main(TickFixture):
+    default_cli = "/Applications/Orca.app/Contents/Resources/bin/orca"
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / "test home"
+        self.default_db = self.home / "Library/Application Support/Orca"
+        self.default_state = self.home / ".local/state/cache-keeper"
+        self.config = self.home / ".config/cache-keeper/config.json"
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text(json.dumps(ENABLED))
+        self.custom_cli = str(self.root / "custom cli")
+        self.bots = [dict(name="sample-bot", paused=False)]
+
+    def install_db(self, directory):
+        directory.mkdir(parents=True)
+        for name in ("agent-session-domain.db", "orchestration.db"):
+            (directory / name).symlink_to(self.root / name)
+
+    def invoke(self, *args, executable=default_cli, missing=False):
+        def run(argv, **kwargs):
+            self.assertEqual(argv[0], executable)
+            self.assertEqual(argv[-3:], ["--json", "--environment", "local"])
+            self.assertEqual(
+                kwargs, dict(capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
+            )
+            command = tuple(argv[1:-3])
+            if missing:
+                self.calls.append(command)
+                raise FileNotFoundError
+            if command[:2] == ("agent", "send"):
+                self.calls.append(command)
+                result = dict(mutation=dict(requestId="req"))
+            elif command[:2] == ("agent", "wait"):
+                self.calls.append(command)
+                result = dict(status="pending")
+            else:
+                result = self.cli(*command)
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps(dict(ok=True, result=result)).encode()
+            )
+
+        mask = os.umask(0o077)
+        try:
+            with (
+                patch.dict(os.environ, {"HOME": str(self.home)}, clear=True),
+                patch.object(sys, "argv", ["keeper.py", *map(str, args)]),
+                patch.object(sys, "stderr", io.StringIO()),
+                patch("subprocess.run", side_effect=run),
+                patch("time.time_ns", return_value=NOW * 1000000),
+            ):
+                return k.main()
+        finally:
+            os.umask(mask)
+
+    def test_custom_cli(self):
+        self.install_db(self.default_db)
+        self.assertEqual(
+            self.invoke("--orca-cli", self.custom_cli, executable=self.custom_cli), 0
+        )
+        self.assertIn(
+            ("agent", "read", "orca_session_id:" + SID, "--limit", "1"), self.calls
+        )
+
+    def test_custom_database(self):
+        database = self.home / "custom database"
+        self.install_db(database)
+        self.assertEqual(self.invoke("--orca-dir", database), 0)
+        self.assertTrue((self.default_state / "keeper.sqlite3").is_file())
+        self.assertFalse(self.default_db.exists())
+
+    def test_custom_state(self):
+        self.install_db(self.default_db)
+        state = self.home / "custom state"
+        self.assertEqual(self.invoke("--state-dir", state), 0)
+        self.assertEqual(
+            {p.name for p in state.iterdir()},
+            {"keeper.sqlite3", "tick.lock", "stage1.jsonl"},
+        )
+        self.assertFalse(self.default_state.exists())
+
+    def test_manual_example_and_scheduled(self):
+        self.install_db(self.default_db)
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(
+            self.invoke("--config", Path(k.__file__).with_name("config.example.json")),
+            0,
+        )
+        self.assertFalse(any(a[:2] == ("agent", "send") for a in self.calls))
+        self.assertEqual(self.invoke("--config", self.config), 2)
+        self.assertEqual(sum(a[:2] == ("agent", "send") for a in self.calls), 1)
+
+    def test_combined_including_pending_lookup(self):
+        args = (
+            "--config",
+            self.config,
+            "--orca-cli",
+            self.custom_cli,
+            "--orca-dir",
+            self.root,
+            "--state-dir",
+            self.state,
+        )
+        for _ in range(2):
+            self.assertEqual(self.invoke(*args, executable=self.custom_cli), 2)
+        self.assertEqual(sum(a[:2] == ("agent", "send") for a in self.calls), 1)
+        self.assertIn(("agent", "wait", "req", "--timeout", "1"), self.calls)
+        self.assertEqual(self.rows("attempts")[0]["request"], "req")
+        self.assertFalse(self.default_state.exists())
+
+    def test_no_fallback(self):
+        self.install_db(self.default_db)
+        bad = self.home / "invalid"
+        bad.write_text("{")
+        missing = self.home / "absent"
+        for path in (missing, bad):
+            self.assertEqual(self.invoke("--config", path), 64)
+        self.assertEqual(self.invoke("--state-dir", bad), 1)
+        self.assertFalse(self.default_state.exists())
+        self.assertEqual(self.invoke("--orca-dir", missing), 1)
+        self.assertFalse(missing.exists())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(
+            self.invoke("--orca-cli", missing, executable=str(missing), missing=True), 1
+        )
+        self.assertEqual(len(self.calls), 1)
