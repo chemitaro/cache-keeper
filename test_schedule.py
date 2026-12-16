@@ -4,6 +4,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import unittest
 from unittest.mock import patch
 
 import keeper as k
@@ -253,3 +254,61 @@ class Batch(Fixture):
         self.assertEqual(self.rows(), [])
         self.assertEqual(self.observations(), [])
         self.assertEqual(sum(args[1] == "read" for args in self.calls), 32)
+
+
+class Clock(unittest.TestCase):
+    def exercise(self, start, durations, jumps=None, skip_cost=0):
+        self.wall = start
+        starts, skips, ends = [], [], []
+        jumps = iter(jumps or [])
+
+        def sleep(seconds):
+            self.assertTrue(0 < seconds <= 1)
+            self.wall += round(seconds * 1000)
+            if self.wall % 300000 == 0:
+                self.wall += next(jumps, 0)
+
+        def run(due, actual):
+            starts.append((due, actual))
+            self.wall += durations[len(starts) - 1]
+            ends.append(self.wall)
+            return self.wall
+
+        def skip(due, count, reason):
+            skips.append((due, count, reason))
+            self.wall += skip_cost
+
+        k.schedule(lambda: self.wall, sleep, run, skip, lambda: len(starts) == len(durations))
+        return starts, skips, ends
+
+    def test_strict_start_end_and_restart(self):
+        for start, first in ((299999, 300000), (300000, 600000), (300001, 600000)):
+            starts, skips, _ = self.exercise(start, [300000, 299999, 0])
+            self.assertEqual(starts, [(t, t) for t in (first, first + 300000, first + 600000)])
+            self.assertFalse(skips)
+
+    def test_overrun_boundaries(self):
+        for elapsed, count in ((300001, 1), (471000, 1), (600000, 1), (601000, 2)):
+            starts, skips, _ = self.exercise(0, [elapsed, 0])
+            self.assertEqual(skips, [(600000, count, "overrun")])
+            resume = 600000 + count * 300000
+            self.assertEqual(starts, [(300000, 300000), (resume, resume)])
+
+    def test_delayed_recording_rechecks_wall_and_reversal(self):
+        starts, skips, _ = self.exercise(299999, [0, -400000, 0], [899999], 2)
+        self.assertEqual(skips, [(300000, 2, "delayed"), (900000, 1, "delayed")])
+        self.assertEqual(starts, [(1200000, 1200003), (1500000, 1500000), (1800000, 1800000)])
+
+    def test_twelve_windows(self):
+        starts, skips, judgments = self.exercise(
+            0, [5000, 45000] * 6, [0, 5000] * 6
+        )
+        self.assertFalse(skips)
+        self.assertEqual(starts, [(i * 300000, i * 300000 + (0 if i % 2 else 5000))
+                                  for i in range(1, 13)])
+        for left, right in zip(judgments, judgments[1:]):
+            self.assertLess(right - left, 360000)
+            # The latest possible next observation is still before the open end.
+            self.assertTrue(left + 1 <= right < left + 1 + 360000)
+        for age, expected in ((53, "wake"), (59, "miss")):
+            self.assertEqual(k.decide(k.Chat(SID, "done", age, work=1)).action, expected)

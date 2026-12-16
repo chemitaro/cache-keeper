@@ -1022,6 +1022,31 @@ def response(p, args):
     return data["result"]
 
 
+INTERVAL_MS = 300_000
+
+
+def schedule(clock, sleep, run, skip, stopping):
+    due = (clock() // INTERVAL_MS + 1) * INTERVAL_MS
+    while not stopping():
+        now = clock()
+        if now < due:
+            sleep(min(1, (due - now) / 1000))
+            continue
+        delayed = (now - due) // INTERVAL_MS
+        if delayed:
+            skip(due, delayed, "delayed")
+            due += delayed * INTERVAL_MS
+            continue
+        if stopping():
+            break
+        end = run(due, now)
+        due += INTERVAL_MS
+        if end > due:
+            count = (end - due - 1) // INTERVAL_MS + 1
+            skip(due, count, "overrun")
+            due += count * INTERVAL_MS
+
+
 def absolute_path(value):
     path = Path(value)
     if not path.is_absolute():
