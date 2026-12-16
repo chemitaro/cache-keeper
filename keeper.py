@@ -3,13 +3,17 @@
 import argparse
 import fcntl
 import json
+import math
 import os
+import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -185,6 +189,144 @@ def compact_hint(cli, sid):
         ] == ["/compact"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+class PrefixStart(NamedTuple):
+    ns: int
+    cwd: Path
+    memory: Path | None
+    project: Path
+
+
+def timestamp_ns(value):
+    if not isinstance(value, str):
+        raise ValueError
+    stamp = datetime.fromisoformat(
+        value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value
+    )
+    if stamp.tzinfo is None:
+        raise ValueError
+    delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    fraction = re.search(r"[.,]([0-9]+)", value)
+    ns = int(fraction[1][:9].ljust(9, "0")) if fraction else 0
+    return (delta.days * 86400 + delta.seconds) * 10**9 + ns
+
+
+PREFIX_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    OverflowError,
+    RecursionError,
+)
+CLAUDE_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.I | re.ASCII)
+
+
+def transcript(directory, uid):
+    found = None
+    for project in (directory / "projects").iterdir():
+        if not stat.S_ISDIR(project.lstat().st_mode):
+            continue
+        path = project / (uid + ".jsonl")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            project.lstat()  # distinguish a vanished project from an absent session
+            continue
+        if found or not stat.S_ISREG(info.st_mode):
+            raise ValueError
+        found = path
+    if not found:
+        raise ValueError
+    return found
+
+
+def regular_reader(path, follow=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if not follow:
+        flags |= os.O_NOFOLLOW
+    stream = os.fdopen(os.open(path, flags), encoding="utf-8")
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        stream.close()
+        raise ValueError
+    return stream
+
+
+def fingerprint(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def read_launch(path, uid):
+    launch = memory = None
+    before = fingerprint(path.lstat())
+    with regular_reader(path) as stream:
+        if fingerprint(os.fstat(stream.fileno())) != before:
+            raise ValueError
+        for line in stream:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError
+            session = row.get("sessionId")
+            if (
+                not isinstance(session, str)
+                or session.lower() != uid
+                or row.get("isSidechain") is True
+                or row.get("type") != "attachment"
+            ):
+                continue
+            attachment = row.get("attachment")
+            if (
+                not isinstance(attachment, dict)
+                or attachment.get("type") != "instructions"
+            ):
+                continue
+            files = attachment.get("files", [])
+            if not isinstance(files, list):
+                raise ValueError
+            for entry in files:
+                if isinstance(entry, dict) and entry.get("type") == "AutoMem":
+                    candidate = Path(entry["path"])
+                    if candidate.is_absolute() and candidate.name == "MEMORY.md":
+                        memory = candidate
+            if attachment.get("reason") == "session_start" or (
+                launch is None and "reason" not in attachment
+            ):
+                launch = row.get("timestamp"), row.get("cwd"), memory
+        if fingerprint(path.lstat()) != before or launch is None:
+            raise ValueError
+    return launch
+
+
+def prefix_start(latest, worktree, directory, now):
+    """Return None for legacy turns, a hold reason on error, or the launch data."""
+    item = latest[0] if latest else None
+    if not isinstance(item, str) or not item:
+        return "prefix_unknown"
+    if not item.startswith("legacy:claude:"):
+        return None
+    uid, _, suffix = item.removeprefix("legacy:claude:").partition(":")
+    if not CLAUDE_ID.fullmatch(uid) or not suffix:
+        return "prefix_unknown"
+    try:
+        completed = latest[1]
+        if type(completed) not in (int, float) or not math.isfinite(completed):
+            raise ValueError
+        path = transcript(directory, uid.lower())
+        stamp, cwd, memory = read_launch(path, uid.lower())
+        ns = timestamp_ns(stamp)
+        if not 0 < ns <= min(completed, now) * 1_000_000:
+            raise ValueError
+        cwd = Path(cwd)
+        if not cwd.is_absolute() or not stat.S_ISDIR(cwd.stat().st_mode):
+            raise ValueError
+        if isinstance(worktree, str) and "::" in worktree:
+            expected = Path(worktree.partition("::")[2])
+            if expected.is_absolute() and not cwd.samefile(expected):
+                raise ValueError
+        return PrefixStart(ns, cwd, memory, path.parent)
+    except PREFIX_ERRORS:
+        return "prefix_unknown"
 
 
 def tick(root, state, config, cli, clock):
