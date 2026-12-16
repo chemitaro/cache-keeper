@@ -1,0 +1,740 @@
+"""One local cache-keeper tick. All timestamps are Unix milliseconds."""
+
+import argparse
+import fcntl
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NamedTuple
+
+
+@dataclass
+class Chat:
+    sid: str
+    state: str
+    age: float | None
+    home: bool = False
+    exclude: bool = False
+    always: bool = False
+    pulse: bool = False
+    parent: bool = False
+    finished: bool = False
+    role: str = "unknown"
+    completed: float | None = None
+    mark_ms: float | None = None
+    streak: int = 0
+    compacted: bool | None = None
+    paused: bool = False
+    work: float | None = None
+
+
+class Decision(NamedTuple):
+    action: str
+    reason: str
+
+
+def decide(chat, start=53, idle=180, end=59):
+    if chat.paused:
+        return Decision("none", "bot_inactive")
+    if chat.state != "done":
+        return Decision("none", "not_done")
+    if chat.age < start:
+        return Decision("none", "early")
+    if chat.age >= end:
+        return Decision("miss", "outside_window")
+    if chat.compacted:
+        return Decision("sleep", "compacted")
+    if chat.home:
+        return Decision("wake", "home")
+    if chat.parent:
+        return Decision("wake", "workers")
+    if chat.finished:
+        return Decision("sleep", "finished")
+    if chat.work is None:
+        return Decision("none", "work_unknown")
+    if chat.work < idle:
+        return Decision("wake", "recent")
+    return Decision("sleep", "idle")
+
+
+MINUTE = 60000
+
+
+def ledger(path):
+    db = sqlite3.connect(path)
+    if db.execute("pragma user_version").fetchone()[0] not in (0, 1):
+        db.close()
+        raise ValueError("schema")
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS decisions(
+            at_ms INTEGER, session_id TEXT, epoch TEXT, updated_ms INTEGER,
+            state TEXT, age_min REAL, work_min REAL, action TEXT, reason TEXT,
+            compact_allowed INTEGER, result TEXT);
+        CREATE INDEX IF NOT EXISTS events ON decisions(session_id,epoch,updated_ms);
+        CREATE TABLE IF NOT EXISTS sends(
+            session_id TEXT NOT NULL, epoch TEXT NOT NULL, message_id TEXT NOT NULL,
+            sent_ms INTEGER NOT NULL, kind TEXT NOT NULL,
+            PRIMARY KEY(session_id,epoch,message_id));
+        CREATE TABLE IF NOT EXISTS attempts(
+            session_id TEXT,epoch TEXT,updated_ms INTEGER,result TEXT,request TEXT,
+            op TEXT,delivery TEXT,turn_id TEXT,PRIMARY KEY(session_id,epoch,updated_ms));
+        PRAGMA user_version=1;
+    """)
+    return db
+
+
+def readonly(path):
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def turns(db, sid, epoch):
+    return db.execute(
+        """
+        SELECT t.item_id, t.turn_completed_at,
+               json_extract(u.payload_json,'$.body.command.name')='compact'
+        FROM journal_items t LEFT JOIN journal_items u
+          ON u.session_id=t.session_id AND u.epoch=t.epoch
+          AND u.item_id=json_extract(t.payload_json,'$.body.userItemId')
+          AND u.kind='message' AND u.message_role='user'
+        WHERE t.session_id=? AND t.epoch=? AND t.root=1 AND t.hidden=0
+          AND t.kind='turn' AND t.turn_completed_at IS NOT NULL
+        ORDER BY t.turn_completed_at DESC, t.sequence DESC
+    """,
+        (sid, epoch),
+    )
+
+
+def history(log, db, sid, epoch, now, chat):
+    sent = {
+        r[0]
+        for r in log.execute(
+            "select turn_id from attempts where session_id=? and epoch=? and result='sent'",
+            (sid, epoch),
+        )
+    }
+    work_ms = None
+    for index, (turn, completed, compact) in enumerate(turns(db, sid, epoch)):
+        if not isinstance(completed, (float, int)) or completed <= 0:
+            return
+        if index == 0:
+            chat.completed = (now - completed) / MINUTE
+        if completed > now:
+            return
+        if turn in sent:
+            chat.streak += 1
+        elif not compact:
+            work_ms = completed
+            chat.work = (now - completed) / MINUTE
+            break
+    mark = db.execute(
+        """
+        SELECT json_extract(payload_json,'$.observedAt')
+        FROM journal_items WHERE session_id=? AND epoch=? AND hidden=0 AND root=1
+          AND kind='status' AND json_extract(payload_json,'$.body.compaction') IS NOT NULL
+        ORDER BY sequence DESC LIMIT 1""",
+        (sid, epoch),
+    ).fetchone()
+    if not mark:
+        chat.compacted = False if chat.completed is not None else None
+    elif isinstance(mark[0], (int, float)) and 0 < mark[0] <= now:
+        chat.mark_ms = mark[0]
+        chat.compacted = work_ms is None or mark[0] > work_ms
+
+
+def safe(age):
+    return age is not None and 0 <= age < 60
+
+
+def controls(chat, choice, config):
+    if chat.exclude:
+        return "excluded", "none"
+    if chat.pulse:
+        return "coord_pulse", "none"
+    if (
+        chat.always
+        and not chat.paused
+        and chat.state == "done"
+        and chat.age is not None
+        and config.get("start", 53) <= chat.age < config.get("end", 59)
+        and choice.reason not in ("epoch_unknown", "receipt_unknown")
+    ):
+        return "always", "wake"
+    return None, choice.action
+
+
+def compact_hint(cli, sid):
+    try:
+        reply = cli("agent", "read", "orca_session_id:" + sid, "--limit", "1")
+        entries = reply["entries"]
+        if (
+            reply["orcaSessionId"] != sid
+            or not isinstance(entries, list)
+            or len(entries) != 1
+        ):
+            return None
+        entry = entries[0]
+        return entry["role"] == "user" and entry["text"].strip().split(maxsplit=1)[
+            :1
+        ] == ["/compact"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def tick(root, state, config, cli, clock):
+    tick_ms = clock()
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if (
+        state.is_symlink()
+        or state.stat().st_uid != os.getuid()
+        or state.stat().st_mode & 0o077
+    ):
+        raise ValueError("private directory required")
+    with ExitStack() as stack:
+        lock = stack.enter_context((state / "tick.lock").open("a"))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        log = stack.enter_context(closing(ledger(state / "keeper.sqlite3")))
+        db = stack.enter_context(closing(readonly(root / "agent-session-domain.db")))
+        org = stack.enter_context(closing(readonly(root / "orchestration.db")))
+        records = stack.enter_context(
+            (state / "stage1.jsonl").open("a", encoding="utf-8")
+        )
+        active = workers(cli)
+        bots = bot_chats(cli)
+        agents = cli("agent", "list")
+        if agents["truncated"]:
+            raise ValueError("incomplete")
+        budget = 10
+        exit_code = 0
+        pending = log.execute("""select session_id,epoch,updated_ms,request,op,delivery from attempts
+            where result='pending' or (result='unknown' and request is not null)""").fetchall()
+        for args in pending:
+            try:
+                if args[4] is None:
+                    cli("agent", "wait", args[3], "--timeout", "1")
+                    exit_code = 2
+                elif settle(log, db, cli, *args) != "sent":
+                    exit_code = 2
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                exit_code = 2
+        for a in agents["agents"]:
+            if a["kind"] != "chat" or a["agent"] not in (
+                "claude",
+                "codex",
+                "antigravity",
+            ):
+                continue
+            sid = a["orcaSessionId"]
+            updated = a.get("updatedAt")
+            now = clock()
+            valid = type(updated) is int and 0 < updated <= now
+            if not valid:
+                updated = None
+            status = a.get("state")
+            if status not in ("working", "blocked", "waiting", "done"):
+                status = "unknown"
+            chat = Chat(sid, status, (now - updated) / MINUTE if valid else None)
+            generation = db.execute(
+                "select epoch from journal_chat_state where session_id=?", (sid,)
+            ).fetchone()
+            epoch = generation[0] if generation else None
+            chat.home, chat.paused = bots.get(sid, (False, False))
+            chat.exclude = sid in config.get("exclude", [])
+            chat.always = sid in config.get("always", [])
+            if epoch:
+                history(log, db, sid, epoch, now, chat)
+            warning = None
+            inventory = active
+            if (
+                chat.streak >= 26
+                and status == "done"
+                and valid
+                and config.get("start", 53) <= chat.age < config.get("end", 59)
+            ):
+                try:
+                    inventory = workers(cli)
+                    warning = "rechecked"
+                except (OSError, ValueError, TypeError, KeyError):
+                    warning = "unavailable"
+                    inventory = {}
+            problem = roles(org, inventory, a, chat)
+            if warning == "rechecked":
+                warning = (
+                    "live_worker"
+                    if chat.parent
+                    else ("unavailable" if problem else "no_live_worker")
+                )
+            if chat.home:
+                chat.role = "home"
+            elif sid in bots and chat.role == "chat":
+                chat.role = "bot"
+            if not valid:
+                choice = Decision("none", "time_unknown")
+            elif not epoch:
+                choice = Decision("none", "epoch_unknown")
+            else:
+                choice = decide(
+                    chat,
+                    config.get("start", 53),
+                    config.get("idle", 180),
+                    config.get("end", 59),
+                )
+                if problem and choice.reason in (
+                    "recent",
+                    "idle",
+                    "finished",
+                    "work_unknown",
+                ):
+                    choice = Decision("none", problem)
+            if choice.action == "miss":
+                seen = log.execute(
+                    """select reason from decisions where session_id=? and epoch=?
+                    and updated_ms=? order by rowid desc limit 1""",
+                    (sid, epoch, updated),
+                ).fetchone()
+                if not seen or seen[0] != "early":
+                    choice = Decision("cold", "outside_window")
+            result = "observe"
+            unresolved = log.execute(
+                """select result from attempts where session_id=? and epoch=?
+                and result in ('pending','unknown') limit 1""",
+                (sid, epoch),
+            ).fetchone()
+            if unresolved:
+                chat.work = None
+                choice = Decision("none", "receipt_unknown")
+                result = unresolved[0]
+                exit_code = 2
+            control, effective = controls(chat, choice, config)
+            safety = "ok" if safe(chat.completed) else "unsafe_c"
+            if warning == "unavailable":
+                safety = "worker_unknown"
+            check = {}
+            if (
+                effective == "wake"
+                and safety == "ok"
+                and config.get("send") is True
+                and config.get("owner_log_ready") is True
+                and a["agent"] == "claude"
+                and a["agent"] in config.get("verified", [])
+            ):
+                if budget == 0:
+                    result = "limit"
+                else:
+                    try:
+                        result = send(log, db, cli, a, epoch, config, clock, check)
+                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                        result = "unknown"
+                    if result in ("unknown", "pending", "unmatched", "race", "failed"):
+                        exit_code = 2
+                    if result not in ("changed", "duplicate", "expired", "unsafe_c"):
+                        budget -= 1
+            with log:
+                log.execute(
+                    "insert into decisions values(?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        now,
+                        sid,
+                        epoch,
+                        updated,
+                        chat.state,
+                        chat.age,
+                        chat.work,
+                        *choice,
+                        False,
+                        result,
+                    ),
+                )
+            hint = (
+                compact_hint(cli, sid)
+                if not config.get("send") and chat.state == "done" and not chat.paused
+                else None
+            )
+            record = dict(
+                tick_ms=tick_ms,
+                at_ms=now,
+                hint=hint,
+                in_window=valid
+                and config.get("start", 53) <= chat.age < config.get("end", 59),
+                session_id=sid,
+                epoch=epoch,
+                updated_ms=updated,
+                state=chat.state,
+                role=chat.role,
+                provider=a["agent"],
+                a=chat.work,
+                b=chat.age,
+                c=chat.completed,
+                compacted=chat.compacted,
+                mark_ms=chat.mark_ms,
+                streak=chat.streak,
+                action=choice.action,
+                reason=choice.reason,
+                control=control,
+                effective=effective,
+                miss=choice.action == "miss",
+                result=result,
+                warning=warning,
+                safety=safety,
+                **check,
+            )
+            print(json.dumps(record, allow_nan=False), file=records, flush=True)
+        return exit_code
+
+
+def workers(cli):
+    base = (
+        "orchestration",
+        "worker-list",
+        "--full",
+        "--limit",
+        "100",
+        "--terminal-state",
+        "active",
+    )
+    args = base
+    found = {}
+    cursors = set()
+    while True:
+        page = cli(*args)
+        info = page.get("page", page)
+        cursor = info.get("nextCursor")
+        if (
+            page["scope"]["source"] != "all"
+            or (info.get("hasMore") and not cursor)
+            or any(
+                not cursor or not w.endswith("Follow page.nextCursor with --cursor.")
+                for w in page.get("warnings", [])
+            )
+        ):
+            raise ValueError("incomplete workers")
+        for w in page["workers"]:
+            found[w["dispatchId"]] = w
+        if not cursor:
+            return found
+        if cursor in cursors:
+            raise ValueError("cursor loop")
+        cursors.add(cursor)
+        args = base + ("--cursor", cursor)
+
+
+def pulse(agent, runs):
+    if not runs:
+        return False
+    folder = agent["worktreeId"].partition("::")[2]
+    if not folder:
+        return False
+    path = Path(folder) / ".workbench/coordinate/pulse.state.json"
+    try:
+        data = json.loads(path.read_text())
+        if data["run_id"] not in runs or data["status"] != "running":
+            return False
+        pid = data["pid"]
+        if type(pid) is not int or pid <= 0:
+            raise ValueError("pid")
+        os.kill(pid, 0)
+        return True
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def roles(org, active, a, chat):
+    runs = {
+        r[0]
+        for r in org.execute(
+            "select id from runs where coordinator_orca_session_id=?", (chat.sid,)
+        )
+    }
+    chat.pulse = pulse(a, runs)
+    chat.role = "former" if runs else "chat"
+    problem = None
+    for dispatch, run in org.execute(
+        """select d.id,d.run_id from dispatch_contexts d
+        join runs r on r.id=d.run_id where r.coordinator_orca_session_id=? and d.status='dispatched'""",
+        (chat.sid,),
+    ):
+        w = active.get(dispatch)
+        if not w or w["runId"] != run or w["dispatchStatus"] != "dispatched":
+            problem = "worker_unknown"
+            continue
+        projection = w["projection"]
+        if projection["liveness"]["verdict"] == "exited":
+            continue
+        if (
+            projection["outcome"] != "in_progress"
+            or projection["liveness"]["verdict"] != "live"
+        ):
+            problem = "worker_unknown"
+            continue
+        chat.parent = True
+        chat.role = "waiting"
+    job = org.execute(
+        """select status from dispatch_contexts where assignee_orca_session_id=?
+        order by dispatched_at desc,id desc limit 1""",
+        (chat.sid,),
+    ).fetchone()
+    if job:
+        if job[0] not in ("completed", "failed", "dispatched"):
+            return "dispatch_unknown"
+        chat.finished = job[0] in ("completed", "failed")
+        if not chat.parent:
+            chat.role = "finished" if chat.finished else "open"
+    return problem
+
+
+def bot_chats(cli):
+    page = cli("bot", "list")
+    if page.get("unreachable"):
+        raise ValueError("bot inventory")
+    result = {}
+    for bot in page["bots"]:
+        for c in cli("bot", "chats", "--bot", bot["name"])["chats"]:
+            if c["id"] in result:
+                raise ValueError("duplicate chat")
+            result[c["id"]] = (c["home"], c["closed"] or bot["paused"])
+    return result
+
+
+DEFAULT_MESSAGE = "[見張り番] 定期連絡です。作業せず NO_REPLY だけで答えてください。"
+
+
+def settle(log, db, cli, sid, epoch, updated, request, op, delivery):
+    key = (sid, epoch, updated)
+    row = db.execute(
+        """select j.item_id,j.submitted_at,j.queued
+        from journal_submission_attempts j join journal_items i
+        on i.session_id=j.session_id and i.epoch=j.epoch and i.item_id=j.item_id
+        where j.session_id=? and j.epoch=? and j.message_id=? and i.root=1
+        and i.message_role='user' and i.kind='message'
+        and json_extract(i.payload_json,'$.body.typedBy') is null
+        and json_extract(i.payload_json,'$.body.from') is null""",
+        (sid, epoch, op),
+    ).fetchall()
+    if len(row) != 1:
+        return "unmatched"
+    item, sent, queued = row[0]
+    with log:
+        log.execute(
+            "insert or ignore into sends values(?,?,?,?,?)",
+            (sid, epoch, item, sent, "wake"),
+        )
+    reply = cli("agent", "wait", request, "--timeout", "1")
+    if (
+        reply.get("requestId") != request
+        or reply.get("orcaSessionId") != sid
+        or reply.get("status") != "done"
+    ):
+        return "pending"
+    result = (
+        "race"
+        if queued or delivery != "admitted_submitted" or reply.get("turn") != "own"
+        else "sent"
+    )
+    if reply.get("outcome") != "success":
+        result = "failed"
+    turns = db.execute(
+        """select t.item_id from journal_items t
+        left join journal_send_receipts r on r.session_id=t.session_id and r.epoch=t.epoch and r.message_id=?
+        where t.session_id=? and t.epoch=? and t.kind='turn' and t.root=1 and t.hidden=0
+        and t.turn_completed_at is not null and json_extract(t.payload_json,'$.body.userItemId')
+            in (?,json_extract(r.payload_json,'$.providerItemId'))""",
+        (op, sid, epoch, item),
+    ).fetchall()
+    if result == "sent" and len(turns) != 1:
+        return "unmatched"
+    with log:
+        log.execute(
+            """update attempts set result=?,turn_id=? where session_id=? and epoch=? and updated_ms=?""",
+            (result, turns[0][0] if result == "sent" else None, *key),
+        )
+    return result
+
+
+def send(log, db, cli, a, epoch, config, clock, check):
+    sid = a["orcaSessionId"]
+    fresh = cli("agent", "list")
+    matches = [v for v in fresh["agents"] if v.get("orcaSessionId") == sid]
+    generation = db.execute(
+        "select epoch from journal_chat_state where session_id=?", (sid,)
+    ).fetchone()
+    if (
+        fresh["truncated"]
+        or len(matches) != 1
+        or generation != (epoch,)
+        or any(
+            matches[0][field] != a[field]
+            for field in ("kind", "agent", "updatedAt", "state")
+        )
+        or matches[0]["state"] != "done"
+    ):
+        return "changed"
+    key = (sid, epoch, a["updatedAt"])
+    start = config.get("start", 53)
+    latest = turns(db, sid, epoch).fetchone()
+    now = clock()
+    completed = latest[1] if latest else None
+    check["send_ms"] = now
+    check["send_c"] = (
+        (now - completed) / MINUTE
+        if isinstance(completed, (float, int)) and completed > 0
+        else None
+    )
+    if not safe(check["send_c"]):
+        return "unsafe_c"
+    if not start <= (now - a["updatedAt"]) / MINUTE < config.get("end", 59):
+        return "expired"
+    with log:
+        if not log.execute(
+            "insert or ignore into attempts(session_id,epoch,updated_ms,result) values(?,?,?,'unknown')",
+            key,
+        ).rowcount:
+            return "duplicate"
+    reply = cli(
+        "agent",
+        "send",
+        "orca_session_id:" + sid,
+        config.get("message", DEFAULT_MESSAGE),
+    )
+    r = reply.get("receipt") or {}
+    request = r.get("requestId") or (reply.get("mutation") or {}).get("requestId")
+    if not isinstance(request, str) or not request:
+        return "unknown"
+    with log:
+        log.execute(
+            "update attempts set request=? where session_id=? and epoch=? and updated_ms=?",
+            (request, *key),
+        )
+    if not r:
+        return "unknown"
+    chat = r["chat"]
+    if (
+        r["kind"] != "chat"
+        or r["orcaSessionId"] != sid
+        or chat["sessionId"] != sid
+        or chat["epoch"] != epoch
+    ):
+        return "unknown"
+    request, op, delivery = r["requestId"], chat["operationId"], r["delivery"]
+    with log:
+        log.execute(
+            """update attempts set request=?,op=?,delivery=?,result='pending'
+            where session_id=? and epoch=? and updated_ms=?""",
+            (request, op, delivery, *key),
+        )
+    return settle(log, db, cli, *key, request, op, delivery)
+
+
+def load_config(path):
+    config = json.loads(path.read_text()) if path else {}
+    if not isinstance(config, dict) or set(config) - {
+        "send",
+        "owner_log_ready",
+        "verified",
+        "start",
+        "idle",
+        "end",
+        "message",
+        "always",
+        "exclude",
+    }:
+        raise ValueError
+    for key in ("send", "owner_log_ready"):
+        if type(config.get(key, False)) is not bool:
+            raise ValueError
+    for key in ("verified", "always", "exclude"):
+        value = config.get(key, [])
+        if not isinstance(value, list) or not all(
+            isinstance(x, str) and x for x in value
+        ):
+            raise ValueError
+    if set(config.get("verified", [])) - {"claude", "codex"}:
+        raise ValueError
+    message = config.get("message", DEFAULT_MESSAGE)
+    if (
+        not isinstance(message, str)
+        or not message.startswith("[見張り番] ")
+        or len(message) > 160
+        or not message.isprintable()
+        or not message.removeprefix("[見張り番] ").strip()
+    ):
+        raise ValueError
+    if (
+        type(config.get("start", 53)) is not int
+        or config.get("start", 53) not in (53, 54)
+        or type(config.get("end", 59)) is not int
+        or not config.get("start", 53) < config.get("end", 59) <= 59
+        or type(config.get("idle", 180)) is not int
+        or config.get("idle", 180) < 1
+    ):
+        raise ValueError
+    return config
+
+
+def orca(*args):
+    command = "/Applications/Orca.app/Contents/Resources/bin/orca"
+    try:
+        p = subprocess.run(
+            [command, *args, "--json", "--environment", "local"],
+            capture_output=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError from None
+    data = json.loads(p.stdout)
+    if p.returncode or data.get("ok") is not True:
+        if args[:2] == ("agent", "send"):
+            error = data.get("error") or {}
+            return {
+                "mutation": {
+                    "requestId": error.get("requestId")
+                    or (data.get("mutation") or {}).get("requestId")
+                }
+            }
+        if args[:2] == ("agent", "wait"):
+            return {}
+        raise OSError("orca")
+    return data["result"]
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path)
+    args = parser.parse_args()
+    try:
+        config = load_config(args.config)
+    except (ValueError, OSError):
+        print("invalid configuration", file=sys.stderr)
+        return 64
+    home = Path.home()
+    try:
+        return tick(
+            home / "Library/Application Support/Orca",
+            home / ".local/state/cache-keeper",
+            config,
+            orca,
+            lambda: time.time_ns() // 1000000,
+        )
+    except BlockingIOError:
+        return 75
+    except (
+        ValueError,
+        OSError,
+        sqlite3.Error,
+        TypeError,
+        KeyError,
+        AttributeError,
+        OverflowError,
+    ):
+        print("cache-keeper: source or storage unavailable", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

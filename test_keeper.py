@@ -1,0 +1,988 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+import keeper as k
+
+
+class Decisions(unittest.TestCase):
+    def test_home_only_inside_window(self):
+        for minutes, state, expected in [
+            (52, "done", "none"),
+            (53, "done", "wake"),
+            (57.99, "done", "wake"),
+            (58, "done", "wake"),
+            (58.99, "done", "wake"),
+            (59, "done", "miss"),
+            (55, "working", "none"),
+            (55, "blocked", "none"),
+            (55, "waiting", "none"),
+        ]:
+            self.assertEqual(
+                k.decide(k.Chat("a", state, minutes, home=True)).action, expected
+            )
+
+        self.assertEqual(
+            k.decide(k.Chat("a", "done", 58, home=True), end=58).action, "miss"
+        )
+
+    def test_priority_and_missing_data(self):
+        for fields, action, reason in [
+            (dict(exclude=True, home=True), "wake", "home"),
+            (dict(pulse=True, parent=True), "wake", "workers"),
+            (dict(always=True), "none", "work_unknown"),
+            (dict(parent=True, finished=True), "wake", "workers"),
+            (dict(finished=True), "sleep", "finished"),
+            (dict(), "none", "work_unknown"),
+            (dict(work=179), "wake", "recent"),
+            (dict(work=180), "sleep", "idle"),
+            (dict(compacted=True, parent=True), "sleep", "compacted"),
+            (dict(compacted=True, home=True), "sleep", "compacted"),
+            (dict(compacted=True, work=10), "sleep", "compacted"),
+        ]:
+            self.assertEqual(
+                k.decide(k.Chat("a", "done", 58, **fields), 54), (action, reason)
+            )
+        self.assertEqual(
+            k.decide(k.Chat("a", "done", 55, work=180), idle=240).action,
+            "wake",
+        )
+
+
+NOW = 2_000_000_000_000
+UPDATED = NOW - 55 * 60000
+SID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+EPOCH = "11111111-2222-3333-4444-555555555555"
+
+
+class TickFixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.state = self.root / "state"
+        self.agent = dict(
+            kind="chat",
+            agent="claude",
+            state="done",
+            updatedAt=UPDATED,
+            orcaSessionId=SID,
+            lastAssistantMessage="SECRET",
+            worktreeId="repo::" + str(self.root),
+        )
+        self.agents = [self.agent]
+        self.bots = []
+        self.workers = []
+        self.calls = []
+        self.now = NOW
+        self.db = sqlite3.connect(self.root / "agent-session-domain.db")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE journal_chat_state(session_id, epoch);
+            CREATE TABLE journal_items(session_id, epoch, item_id, kind, message_role, root,
+                hidden, turn_completed_at, payload_json, sequence);
+            CREATE TABLE journal_submission_attempts(session_id,epoch,message_id,item_id,submitted_at,queued);
+            CREATE TABLE journal_send_receipts(session_id,epoch,message_id,payload_json);
+        """)
+        self.db.execute("insert into journal_chat_state values (?,?)", (SID, EPOCH))
+        self.turn("initial", UPDATED)
+        self.org = sqlite3.connect(self.root / "orchestration.db")
+        self.addCleanup(self.org.close)
+        self.org.executescript("""
+            CREATE TABLE runs(id,coordinator_orca_session_id);
+            CREATE TABLE dispatch_contexts(id,run_id,assignee_orca_session_id,status,dispatched_at);
+        """)
+
+    def turn(self, key, completed, size=50000, human=False, user=None):
+        body = {
+            "contextUsage": {"used": {"usedTokens": size}},
+            "outcome": "success",
+            "userItemId": user or key,
+            "secret": "SECRET",
+        }
+        if human:
+            self.db.execute(
+                "insert into journal_items values (?,?,?,'message','user',1,0,null,?,?)",
+                (
+                    SID,
+                    EPOCH,
+                    key,
+                    json.dumps({"body": {"typedBy": {"by": "host"}}}),
+                    completed - 1,
+                ),
+            )
+        self.db.execute(
+            "insert into journal_items values (?,?,?,'turn',null,1,0,?,?,?)",
+            (
+                SID,
+                EPOCH,
+                "turn:" + key,
+                completed,
+                json.dumps({"body": body}),
+                completed,
+            ),
+        )
+        self.db.commit()
+
+    def cli(self, *args):
+        self.calls.append(args)
+        if args[:2] == ("agent", "read"):
+            return dict(
+                orcaSessionId=SID,
+                entries=[dict(kind="message", role="user", text="/compact")],
+            )
+        if args == ("agent", "list"):
+            return dict(agents=self.agents, truncated=False)
+        if args == ("bot", "list"):
+            return dict(bots=self.bots, unreachable=[])
+        if args[:2] == ("bot", "chats"):
+            return dict(chats=[dict(home=True, id=SID, closed=False)])
+        if args[:2] == ("orchestration", "worker-list"):
+            return dict(
+                workers=self.workers,
+                scope={"source": "all"},
+                nextCursor=None,
+                warnings=[],
+            )
+        self.fail("unexpected command " + str(args[:2]))
+
+    def tick(self, **config):
+        return k.tick(self.root, self.state, config, self.cli, lambda: self.now)
+
+    def rows(self, table="decisions"):
+        with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+            db.row_factory = sqlite3.Row
+            return [dict(r) for r in db.execute("select * from " + table)]
+
+    def observations(self):
+        return [
+            json.loads(line)
+            for line in (self.state / "stage1.jsonl").read_text().splitlines()
+        ]
+
+
+class Tick(TickFixture):
+    def test_compaction_and_return(self):
+        self.bots = [dict(name="sample-bot", paused=False)]
+        self.db.execute("delete from journal_items")
+        self.turn("work", NOW - 220 * 60000)
+        self.db.execute(
+            "insert into journal_items values (?,?,?,'message','user',1,0,null,?,?)",
+            (
+                SID,
+                EPOCH,
+                "cmd",
+                json.dumps({"body": {"command": {"name": "compact"}}}),
+                1,
+            ),
+        )
+        self.db.execute(
+            "insert into journal_items values (?,?,?,'status',null,1,0,null,?,?)",
+            (
+                SID,
+                EPOCH,
+                "mark",
+                json.dumps({"observedAt": UPDATED - 1, "body": {"compaction": {}}}),
+                2,
+            ),
+        )
+        self.turn("summary", UPDATED, user="cmd")
+        self.tick(always=[SID])
+        self.assertEqual(self.rows()[-1]["reason"], "compacted")
+        r = self.observations()[-1]
+        self.assertEqual(
+            (r["role"], r["provider"], r["a"], r["b"], r["c"]),
+            ("home", "claude", 220, 55, 55),
+        )
+        self.assertEqual(
+            (r["compacted"], r["control"], r["effective"]), (True, "always", "wake")
+        )
+        self.turn("returned", UPDATED + 1, size=10, human=True)
+        self.tick(exclude=[SID], always=[SID])
+        r = self.observations()[-1]
+        self.assertEqual(
+            (r["compacted"], r["action"], r["control"], r["effective"]),
+            (False, "wake", "excluded", "none"),
+        )
+        self.assertNotIn("SECRET", (self.state / "stage1.jsonl").read_text())
+
+    def test_observe_no_send(self):
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.rows()[0]["action"], "wake")
+        self.assertEqual(self.rows()[0]["result"], "observe")
+        self.assertFalse(self.rows()[0]["compact_allowed"])
+        self.assertEqual(self.rows("sends"), [])
+        self.now += 300000
+        self.tick()
+        self.tick()
+        self.assertEqual(sum(r["action"] == "miss" for r in self.rows()), 0)
+        self.assertNotIn(b"SECRET", (self.state / "keeper.sqlite3").read_bytes())
+
+    def test_window_sample_and_hint(self):
+        self.now = UPDATED + 52 * 60000
+        self.tick()
+        self.now = UPDATED + 59 * 60000
+        self.tick()
+        self.tick()
+        early, late, repeat = self.observations()
+        self.assertTrue(late["miss"])
+        self.assertFalse(repeat["miss"])
+        self.assertTrue(early["hint"])
+        self.assertFalse(early["compacted"])
+        self.assertFalse(early["in_window"])
+        self.assertEqual(early["tick_ms"], self.now - 7 * 60000)
+
+    def test_unavailable_hint_and_marker(self):
+        def offline(*args):
+            if args[:2] == ("agent", "read"):
+                raise TimeoutError
+            return Tick.cli(self, *args)
+
+        self.cli = offline
+        self.db.execute(
+            "insert into journal_items values (?,?,?,'status',null,1,0,null,?,?)",
+            (
+                SID,
+                EPOCH,
+                "mark",
+                json.dumps({"observedAt": NOW + 1, "body": {"compaction": {}}}),
+                2,
+            ),
+        )
+        self.db.commit()
+        self.tick()
+        r = self.observations()[-1]
+        self.assertEqual((r["compacted"], r["hint"], r["action"]), (None, None, "wake"))
+        self.bots = [dict(name="sample-bot", paused=True)]
+        self.tick(always=[SID])
+        self.assertEqual(self.observations()[-1]["reason"], "bot_inactive")
+        self.assertIsNone(self.observations()[-1]["control"])
+
+    def test_live_dispatch_and_coord_pulse(self):
+        self.db.execute("delete from journal_items")
+        self.db.commit()
+        self.org.execute("insert into runs values('run',?)", (SID,))
+        self.org.execute(
+            "insert into dispatch_contexts values('d','run','worker','dispatched',1)"
+        )
+        self.org.commit()
+        self.workers = [
+            dict(
+                dispatchId="d",
+                runId="run",
+                dispatchStatus="dispatched",
+                projection=dict(liveness=dict(verdict="live"), outcome="in_progress"),
+            )
+        ]
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "workers")
+        path = self.root / ".workbench/coordinate/pulse.state.json"
+        path.parent.mkdir(parents=True)
+        import os
+
+        path.write_text(
+            json.dumps(dict(pid=os.getpid(), status="running", run_id="run"))
+        )
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "workers")
+        self.assertEqual(self.observations()[-1]["control"], "coord_pulse")
+
+    def test_long_streak_rechecks_worker(self):
+        self.org.execute("insert into runs values('run',?)", (SID,))
+        self.org.execute(
+            "insert into dispatch_contexts values('d','run','worker','dispatched',1)"
+        )
+        self.org.commit()
+        self.workers = [
+            dict(
+                dispatchId="d",
+                runId="run",
+                dispatchStatus="dispatched",
+                projection=dict(liveness=dict(verdict="live"), outcome="in_progress"),
+            )
+        ]
+        self.tick()
+        self.db.execute("delete from journal_items")
+        self.turn("job", NOW - 1500 * 60000)
+        with sqlite3.connect(self.state / "keeper.sqlite3") as log:
+            for i in range(26):
+                self.turn(str(i), UPDATED - i * 3000000)
+                log.execute(
+                    "insert into attempts values(?,?,?,'sent',null,null,null,?)",
+                    (SID, EPOCH, i, "turn:" + str(i)),
+                )
+        self.calls.clear()
+
+        def gone(*args):
+            if args[:2] == ("orchestration", "worker-list") and args in self.calls:
+                self.workers[0]["projection"]["liveness"]["verdict"] = "exited"
+            return Tick.cli(self, *args)
+
+        self.cli = gone
+        self.tick(send=True, owner_log_ready=True, verified=["claude"])
+        row = self.observations()[-1]
+        self.assertEqual(
+            (row["streak"], row["warning"], row["action"]),
+            (26, "no_live_worker", "sleep"),
+        )
+        self.assertEqual((row["a"], row["c"]), (1500, 55))
+        self.turn("real", UPDATED + 10)
+        self.tick()
+        self.assertEqual(self.observations()[-1]["streak"], 0)
+
+    def test_home_finished_and_human(self):
+        self.bots = [dict(name="sample-bot", paused=False)]
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "home")
+        self.bots = []
+        self.org.execute(
+            "insert into dispatch_contexts values('d','run',?,'completed',1)", (SID,)
+        )
+        self.org.commit()
+        self.tick()
+        self.assertEqual(self.rows()[-1]["action"], "sleep")
+        self.org.execute("delete from dispatch_contexts")
+        self.org.commit()
+        self.db.execute("delete from journal_items")
+        self.turn("manual", NOW - 181 * 60000, human=True)
+        self.tick()
+        self.assertEqual(self.rows()[-1]["action"], "sleep")
+        self.assertEqual(self.rows()[-1]["compact_allowed"], 0)
+
+    def test_send_receipt_and_dedup(self):
+        opts = dict(send=True, owner_log_ready=True, verified=["claude"])
+
+        def submit(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                self.db.execute(
+                    "insert into journal_submission_attempts values (?,?,?,?,?,0)",
+                    (SID, EPOCH, "op", "orca:op", NOW),
+                )
+                self.db.execute(
+                    "insert into journal_send_receipts values (?,?,?,?)",
+                    (SID, EPOCH, "op", json.dumps(dict(providerItemId="provider:op"))),
+                )
+                self.db.execute(
+                    "insert into journal_items values (?,?,?,'message','user',1,0,null,?,?)",
+                    (SID, EPOCH, "orca:op", '{"body":{}}', NOW),
+                )
+                self.turn("ping", NOW + 1000, user="provider:op")
+                return dict(
+                    receipt=dict(
+                        kind="chat",
+                        orcaSessionId=SID,
+                        requestId="req",
+                        delivery="admitted_submitted",
+                        chat=dict(sessionId=SID, epoch=EPOCH, operationId="op"),
+                    )
+                )
+            if args[:3] == ("agent", "wait", "req"):
+                return dict(
+                    orcaSessionId=SID,
+                    requestId="req",
+                    status="done",
+                    turn="own",
+                    outcome="success",
+                )
+            return Tick.cli(self, *args)
+
+        self.cli = submit
+        self.tick(**opts)
+        self.assertEqual(
+            self.rows("sends"),
+            [
+                dict(
+                    session_id=SID,
+                    epoch=EPOCH,
+                    message_id="orca:op",
+                    sent_ms=NOW,
+                    kind="wake",
+                )
+            ],
+        )
+        self.tick(**opts)
+        self.assertEqual(sum(a[:2] == ("agent", "send") for a in self.calls), 1)
+        self.agent["updatedAt"] = NOW + 1000
+        self.now += 55 * 60000 + 1000
+        self.tick()
+        self.assertAlmostEqual(self.rows()[-1]["work_min"], 110 + 1 / 60)
+
+    def test_completion_guard(self):
+        opts = dict(send=True, owner_log_ready=True, verified=["claude"], always=[SID])
+        for completed in (NOW - 60 * 60000, NOW + 1, None):
+            self.db.execute(
+                "update journal_items set turn_completed_at=?", (completed,)
+            )
+            self.db.commit()
+            self.tick(**opts)
+            self.assertEqual(self.observations()[-1]["safety"], "unsafe_c")
+            self.assertEqual(self.rows("attempts"), [])
+        self.turn("fresh", NOW - 59 * 60000)
+
+        def slow(*args):
+            if args == ("agent", "list") and args in self.calls:
+                self.now += 60000
+            return Tick.cli(self, *args)
+
+        self.calls.clear()
+        self.cli = slow
+        self.tick(**opts)
+        self.assertEqual(self.observations()[-1]["result"], "unsafe_c")
+        self.assertEqual(self.observations()[-1]["send_c"], 60)
+        self.assertEqual(self.rows("attempts"), [])
+
+    def test_recheck_and_gate(self):
+        self.tick(send=True, verified=["claude"])
+        self.tick(send=True, owner_log_ready=True)
+        self.agent["agent"] = "codex"
+        self.tick(send=True, owner_log_ready=True, verified=["codex"])
+        self.assertEqual(self.observations()[-1]["action"], "wake")
+        self.agent["agent"] = "antigravity"
+        self.tick(send=True, owner_log_ready=True, verified=["antigravity"])
+        self.agent["agent"] = "claude"
+        count = 0
+
+        def changed(*args):
+            nonlocal count
+            if args == ("agent", "list"):
+                count += 1
+                if count == 2:
+                    return dict(
+                        agents=[dict(self.agent, state="working")], truncated=False
+                    )
+            return Tick.cli(self, *args)
+
+        self.cli = changed
+        self.tick(send=True, owner_log_ready=True, verified=["claude"])
+        self.assertEqual(self.rows()[-1]["result"], "changed")
+
+    def test_unknown_never_resubmitted(self):
+        def transport(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                raise TimeoutError
+            return Tick.cli(self, *args)
+
+        self.cli = transport
+        for n in range(2):
+            self.assertEqual(
+                self.tick(send=True, owner_log_ready=True, verified=["claude"]), 2
+            )
+        self.assertEqual(sum(a[:2] == ("agent", "send") for a in self.calls), 1)
+        self.assertEqual(self.rows()[-1]["result"], "unknown")
+
+    def test_configured_end_and_last_safe_minute(self):
+        path = self.root / "config.json"
+        for end in [53, 60, True, 58.5]:
+            path.write_text(json.dumps(dict(end=end)))
+            with self.assertRaises(ValueError):
+                k.load_config(path)
+        path.write_text('{"end":58}')
+        self.now = UPDATED + 58 * 60000
+        self.tick(**k.load_config(path))
+        self.assertEqual(self.rows()[-1]["reason"], "outside_window")
+
+        def timeout(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                raise TimeoutError
+            return Tick.cli(self, *args)
+
+        self.cli = timeout
+        self.tick(send=True, owner_log_ready=True, verified=["claude"])
+        self.assertEqual(self.observations()[-1]["send_c"], 58)
+        self.assertEqual(len(self.rows("attempts")), 1)
+
+    def test_cli_invalid_config(self):
+        import subprocess
+        import sys
+
+        config = self.root / "bad.json"
+        config.write_text('{"send":"false","start":60,"message":"SECRET"}')
+        p = subprocess.run(
+            [sys.executable, "-B", k.__file__, "--config", str(config)],
+            capture_output=True,
+        )
+        self.assertEqual(p.returncode, 64)
+        self.assertNotIn(b"SECRET", p.stderr + p.stdout)
+
+    def test_full_worker_pages(self):
+        self.org.execute("insert into runs values('run',?)", (SID,))
+        self.org.execute(
+            "insert into dispatch_contexts values('d','run','w','dispatched',1)"
+        )
+        self.org.commit()
+
+        def pages(*args):
+            if args[:2] == ("orchestration", "worker-list"):
+                if args[-2:] == ("--cursor", "more"):
+                    return dict(
+                        scope=dict(source="all"),
+                        page=dict(hasMore=False),
+                        workers=[
+                            dict(
+                                dispatchId="d",
+                                runId="run",
+                                dispatchStatus="dispatched",
+                                projection=dict(
+                                    liveness=dict(verdict="live"), outcome="in_progress"
+                                ),
+                            )
+                        ],
+                    )
+                return dict(
+                    workers=[],
+                    scope=dict(source="all"),
+                    warnings=[
+                        "Showing 100 of 101 Dispatches, newest first; more are on later pages. Follow page.nextCursor with --cursor."
+                    ],
+                    page=dict(nextCursor="more", hasMore=True),
+                )
+            return Tick.cli(self, *args)
+
+        self.cli = pages
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "workers")
+
+    def test_home_does_not_require_worker_data(self):
+        self.bots = [dict(name="sample-bot", paused=False)]
+        self.org.execute("insert into runs values('run',?)", (SID,))
+        self.org.execute(
+            "insert into dispatch_contexts values('old','run','worker','dispatched',1)"
+        )
+        self.org.commit()
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "home")
+        self.bots = []
+        self.org.execute(
+            "insert into dispatch_contexts values('new','run','second','dispatched',2)"
+        )
+        self.org.commit()
+        self.workers = [
+            dict(
+                dispatchId="new",
+                runId="run",
+                dispatchStatus="dispatched",
+                projection=dict(liveness=dict(verdict="live"), outcome="in_progress"),
+            )
+        ]
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "workers")
+
+    def test_seen_window_is_not_a_miss(self):
+        self.db.execute("delete from journal_items")
+        self.turn("tiny", UPDATED, 120)
+        self.tick()
+        self.assertEqual(self.rows()[-1]["action"], "wake")
+        self.now += 300000
+        self.tick()
+        self.assertEqual(self.rows()[-1]["action"], "cold")
+
+    def test_pending_request_only_waited_and_race_recorded(self):
+        self.tick()
+        with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+            db.execute(
+                "insert into attempts values (?,?,?,'pending','req','op','admitted_submitted',null)",
+                (SID, EPOCH, UPDATED),
+            )
+
+        def wait(*args):
+            if args[:3] == ("agent", "wait", "req"):
+                self.calls.append(args)
+                return dict(
+                    orcaSessionId=SID,
+                    requestId="req",
+                    status="done",
+                    turn="shared",
+                    outcome="success",
+                )
+            return Tick.cli(self, *args)
+
+        self.cli = wait
+        self.db.execute(
+            "insert into journal_submission_attempts values (?,?,?,?,?,1)",
+            (SID, EPOCH, "op", "orca:op", NOW),
+        )
+        self.db.execute(
+            "insert into journal_items values (?,?,?,'message','user',1,0,null,?,?)",
+            (SID, EPOCH, "orca:op", '{"body":{}}', NOW),
+        )
+        self.db.commit()
+        self.assertEqual(
+            self.tick(send=True, owner_log_ready=True, verified=["claude"]), 2
+        )
+        self.assertEqual(self.rows("attempts")[-1]["result"], "race")
+        self.assertIsNone(self.rows("attempts")[-1]["turn_id"])
+        self.assertEqual(len(self.rows("sends")), 1)
+
+    def test_missing_timestamp_and_clock_skew(self):
+        self.agent["updatedAt"] = None
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "time_unknown")
+        self.agent["updatedAt"] = NOW + 1
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "time_unknown")
+
+    def test_pending_is_not_real_work(self):
+        self.tick()
+        with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+            db.execute(
+                "insert into attempts values (?,?,?,'pending','req','op','admitted_submitted',null)",
+                (SID, EPOCH, UPDATED),
+            )
+        self.agent["updatedAt"] = UPDATED + 1
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "receipt_unknown")
+        self.assertIsNone(self.rows()[-1]["work_min"])
+
+    def test_no_history_fallback_to_old_epoch(self):
+        self.db.execute("update journal_chat_state set epoch='new'")
+        self.db.commit()
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "work_unknown")
+
+    def test_window_closes_before_send(self):
+        def slow(*args):
+            if args == ("agent", "list") and args in self.calls:
+                self.now = UPDATED + 59 * 60000
+            return Tick.cli(self, *args)
+
+        self.cli = slow
+        self.tick(send=True, owner_log_ready=True, verified=["claude"])
+        self.assertEqual(self.rows()[-1]["result"], "expired")
+        self.assertEqual(self.observations()[-1]["send_ms"], UPDATED + 59 * 60000)
+        self.assertEqual(self.rows("attempts"), [])
+
+    def test_unconfirmed_request_is_only_queried(self):
+        def unconfirmed(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                return {"mutation": {"requestId": "req"}}
+            if args[:2] == ("agent", "wait"):
+                self.calls.append(args)
+                return {"status": "unproven"}
+            return Tick.cli(self, *args)
+
+        self.cli = unconfirmed
+        for _ in range(2):
+            self.tick(send=True, owner_log_ready=True, verified=["claude"])
+        self.assertEqual(
+            [a[2] for a in self.calls if a[:2] == ("agent", "wait")], ["req"]
+        )
+        self.assertEqual(sum(a[:2] == ("agent", "send") for a in self.calls), 1)
+
+    def test_template_defaults_and_cap(self):
+        import plistlib
+
+        folder = Path(k.__file__).parent
+        cfg = k.load_config(folder / "config.example.json")
+        self.assertFalse(cfg["send"])
+        self.assertFalse(cfg["owner_log_ready"])
+        self.assertEqual(cfg["verified"], [])
+        job = plistlib.loads(
+            (folder / "com.chemitaro.cache-keeper.plist.template").read_bytes()
+        )
+        self.assertEqual(job["StartInterval"], 300)
+        self.assertEqual(job["ProgramArguments"][-2], "--config")
+        self.agents = []
+        for i in range(11):
+            sid = f"sample-{i}"
+            self.agents.append(dict(self.agent, orcaSessionId=sid))
+            self.db.execute("insert into journal_chat_state values (?,?)", (sid, EPOCH))
+            self.db.execute(
+                "insert into journal_items select ?,epoch,item_id,kind,message_role,root,hidden,turn_completed_at,payload_json,sequence from journal_items where session_id=?",
+                (sid, SID),
+            )
+        self.db.commit()
+
+        def lost(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                raise TimeoutError
+            return Tick.cli(self, *args)
+
+        self.cli = lost
+        self.tick(
+            send=True,
+            owner_log_ready=True,
+            verified=["claude"],
+            always=[a["orcaSessionId"] for a in self.agents],
+        )
+        self.assertEqual(len(self.rows("attempts")), 10)
+        self.assertEqual(self.rows()[-1]["result"], "limit")
+
+
+ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
+
+
+class Compatibility(TickFixture):
+    def test_window_milliseconds(self):
+        for start, end in [(53, 59), (54, 58)]:
+            for minute, offset, action in [
+                (start, -1, "none"),
+                (start, 0, "wake"),
+                (end, -1, "wake"),
+                (end, 0, "miss"),
+            ]:
+                with self.subTest(start=start, minute=minute, offset=offset):
+                    age = minute + offset / 60000
+                    chat = k.Chat("sample", "done", age, home=True)
+                    self.assertEqual(
+                        k.decide(chat, start=start, end=end).action, action
+                    )
+
+    def test_last_moment_changes(self):
+        for change in ("epoch", "updatedAt"):
+            self.calls.clear()
+
+            def changed(*args):
+                if args == ("agent", "list") and args in self.calls:
+                    if change == "epoch":
+                        self.db.execute("update journal_chat_state set epoch='next'")
+                        self.db.commit()
+                    else:
+                        return dict(
+                            agents=[dict(self.agent, updatedAt=UPDATED + 1)],
+                            truncated=False,
+                        )
+                return Tick.cli(self, *args)
+
+            self.cli = changed
+            self.tick(**ENABLED, always=[SID])
+            self.assertEqual(self.observations()[-1]["result"], "changed")
+            self.assertEqual(self.rows("attempts"), [])
+            self.db.execute("update journal_chat_state set epoch=?", (EPOCH,))
+            self.db.commit()
+
+    def test_unknown_dispatch(self):
+        self.org.execute(
+            "insert into dispatch_contexts values('d','run',?,'other',1)", (SID,)
+        )
+        self.org.commit()
+        self.tick(**ENABLED)
+        self.assertEqual(self.observations()[-1]["reason"], "dispatch_unknown")
+        self.assertEqual(self.rows("attempts"), [])
+
+    def test_compacted_at_zero_and_suppression(self):
+        self.db.execute(
+            "insert into journal_items values (?,?,?,'status',null,1,0,null,?,?)",
+            (
+                SID,
+                EPOCH,
+                "mark",
+                json.dumps(dict(observedAt=NOW, body=dict(compaction={}))),
+                1,
+            ),
+        )
+        self.db.execute(
+            "insert into journal_items values (?,?,?,'message','user',1,0,null,?,?)",
+            (SID, EPOCH, "cmd", '{"body":{"command":{"name":"compact"}}}', 2),
+        )
+        self.turn("summary", NOW, user="cmd")
+        self.tick(**ENABLED, always=[SID], exclude=[SID])
+        self.assertEqual(self.observations()[-1]["control"], "excluded")
+        self.org.execute("insert into runs values ('run',?)", (SID,))
+        self.org.commit()
+        import os
+
+        pulse = self.root / ".workbench/coordinate/pulse.state.json"
+        pulse.parent.mkdir(parents=True)
+        pulse.write_text(
+            json.dumps(dict(pid=os.getpid(), status="running", run_id="run"))
+        )
+        self.tick(**ENABLED, always=[SID])
+        self.assertEqual(self.observations()[-1]["control"], "coord_pulse")
+        pulse.unlink()
+        self.tick(owner_log_ready=True, verified=["claude"], always=[SID])
+        self.assertEqual(self.rows("attempts"), [])
+
+        def timeout(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                raise TimeoutError
+            return Tick.cli(self, *args)
+
+        self.cli = timeout
+        self.tick(**ENABLED, always=[SID])
+        row = self.observations()[-1]
+        self.assertEqual((row["reason"], row["send_c"]), ("compacted", 0))
+        self.assertEqual(
+            [a for a in self.calls if a[:2] == ("agent", "send")],
+            [
+                (
+                    "agent",
+                    "send",
+                    "orca_session_id:" + SID,
+                    "[見張り番] 定期連絡です。作業せず NO_REPLY だけで答えてください。",
+                )
+            ],
+        )
+
+    def test_storage_refusals(self):
+        import fcntl
+
+        self.state.mkdir(mode=0o700)
+        self.state.chmod(0o755)
+        with self.assertRaises(ValueError):
+            self.tick(**ENABLED)
+        self.state.chmod(0o700)
+        with (self.state / "tick.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                self.tick(**ENABLED)
+        with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+            db.execute("pragma user_version=2")
+        with self.assertRaises(ValueError):
+            self.tick(**ENABLED)
+        self.assertEqual(self.calls, [])
+
+    def test_continue_v1(self):
+        self.state.mkdir(mode=0o700)
+        path = self.state / "keeper.sqlite3"
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                PRAGMA user_version=1;
+                CREATE TABLE sends(
+                    session_id TEXT NOT NULL, epoch TEXT NOT NULL, message_id TEXT NOT NULL,
+                    sent_ms INTEGER NOT NULL, kind TEXT NOT NULL,
+                    PRIMARY KEY(session_id,epoch,message_id));
+                CREATE TABLE decisions(
+                    at_ms INTEGER, session_id TEXT, epoch TEXT, updated_ms INTEGER,
+                    state TEXT, age_min REAL, work_min REAL, action TEXT, reason TEXT,
+                    compact_allowed INTEGER, result TEXT);
+                CREATE TABLE attempts(
+                    session_id TEXT,epoch TEXT,updated_ms INTEGER,result TEXT,request TEXT,
+                    op TEXT,delivery TEXT,turn_id TEXT,PRIMARY KEY(session_id,epoch,updated_ms));
+                INSERT INTO sends VALUES('old','v','input',123,'wake');
+                INSERT INTO decisions VALUES(1,'old','v',2,'done',55,55,'wake','recent',0,'sent');
+            """)
+            db.execute(
+                "insert into attempts values(?,?,?,'pending','req','op','admitted_submitted',null)",
+                (SID, EPOCH, UPDATED),
+            )
+        log = self.state / "stage1.jsonl"
+        prefix = b'{"result":"sent"}\n'
+        log.write_bytes(prefix)
+        config = self.root / "legacy.json"
+        config.write_text(json.dumps(ENABLED))
+        options = k.load_config(config)
+        old_decision = self.rows()[0]
+
+        def submission(epoch, op, item, stamp):
+            self.db.execute(
+                "insert into journal_submission_attempts values(?,?,?,?,?,0)",
+                (SID, epoch, op, item, stamp),
+            )
+            self.db.execute(
+                "insert into journal_items values(?,?,?,'message','user',1,0,null,'{}',?)",
+                (SID, epoch, item, stamp),
+            )
+            self.db.commit()
+
+        def respond(*args):
+            if args[:2] == ("agent", "wait"):
+                self.calls.append(args)
+                return dict(
+                    orcaSessionId=SID,
+                    requestId=args[2],
+                    status="done",
+                    turn="own",
+                    outcome="success",
+                )
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                submission(EPOCH, "new-op", "new-input", self.now + 5)
+                self.turn("response", self.now + 10, user="new-input")
+                return dict(
+                    receipt=dict(
+                        kind="chat",
+                        orcaSessionId=SID,
+                        requestId="new-req",
+                        delivery="admitted_submitted",
+                        chat=dict(sessionId=SID, epoch=EPOCH, operationId="new-op"),
+                    )
+                )
+            return Tick.cli(self, *args)
+
+        self.cli = respond
+        submission("other", "op", "wrong-epoch", NOW - 3)
+        submission(EPOCH, "other", "wrong-op", NOW - 2)
+        self.assertEqual(self.tick(**options), 2)
+        self.assertEqual(len(self.rows("sends")), 1)
+        self.assertEqual(self.observations()[-1]["reason"], "receipt_unknown")
+        submission(EPOCH, "op", "input", NOW - 1)
+        self.turn("reply", NOW, user="input")
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.tick(**options), 0)
+        self.assertEqual(self.observations()[-1]["result"], "duplicate")
+        self.agent["updatedAt"] = NOW
+        self.now += 55 * 60000
+        self.assertEqual(self.tick(**options), 0)
+        self.assertEqual(
+            [a[2] for a in self.calls if a[:2] == ("agent", "wait")], ["req", "new-req"]
+        )
+        self.assertEqual(sum(a[:2] == ("agent", "send") for a in self.calls), 1)
+        self.assertEqual(self.rows()[0], old_decision)
+        self.assertEqual([r["result"] for r in self.rows("attempts")], ["sent", "sent"])
+        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as reader:
+            reader.execute("begin")
+            self.assertEqual(reader.execute("pragma user_version").fetchone(), (1,))
+            self.assertEqual(
+                [r[1:] for r in reader.execute("pragma table_info(sends)")],
+                [
+                    ("session_id", "TEXT", 1, None, 1),
+                    ("epoch", "TEXT", 1, None, 2),
+                    ("message_id", "TEXT", 1, None, 3),
+                    ("sent_ms", "INTEGER", 1, None, 0),
+                    ("kind", "TEXT", 1, None, 0),
+                ],
+            )
+            self.assertEqual(
+                reader.execute(
+                    "select session_id,epoch,message_id,sent_ms,kind from sends order by sent_ms"
+                ).fetchall(),
+                [
+                    ("old", "v", "input", 123, "wake"),
+                    (SID, EPOCH, "input", NOW - 1, "wake"),
+                    (SID, EPOCH, "new-input", self.now + 5, "wake"),
+                ],
+            )
+        self.assertTrue(log.read_bytes().startswith(prefix))
+        self.assertEqual(
+            [r["result"] for r in self.observations()],
+            ["sent", "pending", "observe", "duplicate", "sent"],
+        )
+        self.assertEqual(
+            self.observations()[-1],
+            dict(
+                tick_ms=self.now,
+                at_ms=self.now,
+                updated_ms=NOW,
+                session_id=SID,
+                epoch=EPOCH,
+                state="done",
+                provider="claude",
+                role="chat",
+                a=110,
+                b=55,
+                c=55,
+                compacted=False,
+                mark_ms=None,
+                hint=None,
+                streak=1,
+                warning=None,
+                action="wake",
+                reason="recent",
+                control=None,
+                effective="wake",
+                in_window=True,
+                miss=False,
+                safety="ok",
+                result="sent",
+                send_ms=self.now,
+                send_c=55,
+            ),
+        )
