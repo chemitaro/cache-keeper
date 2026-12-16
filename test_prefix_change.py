@@ -1,7 +1,10 @@
+import io
 import json
+import sqlite3
+import sys
+from contextlib import closing, redirect_stderr, redirect_stdout
 import os
 from pathlib import Path
-import unittest
 from unittest.mock import patch
 
 import keeper as k
@@ -154,7 +157,7 @@ class Launch(PrefixFixture):
             self.assertEqual(self.start(), "prefix_unknown")
         self.write(dict(self.mark, type="api-request-shape"))
         self.assertEqual(self.start(), "prefix_unknown")
-        for tail in (b"{", b"[]", b"\xff"):
+        for tail in (b"{", b"[]", b"\xff", b'{"invalid":NaN}'):
             self.write(self.mark)
             with self.path.open("ab") as stream:
                 stream.write(tail)
@@ -163,10 +166,10 @@ class Launch(PrefixFixture):
     def test_replacement_during_read(self):
         original = json.loads
 
-        def replace(line):
+        def replace(line, **options):
             self.path.unlink()
             self.write(self.mark)
-            return original(line)
+            return original(line, **options)
 
         with patch("json.loads", replace):
             self.assertEqual(self.start(), "prefix_unknown")
@@ -319,3 +322,405 @@ class Changes(PrefixFixture):
 
         with patch.object(Path, "iterdir", entries):
             self.assertEqual(self.check(), "prefix_unknown")
+
+
+ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
+
+
+class Patrol(PrefixFixture):
+    def held(self, reason="prefix_changed", control=None):
+        row = self.observations()[-1]
+        for record in (row, self.rows()[-1]):
+            self.assertEqual(
+                (record["action"], record["reason"], record["result"]),
+                ("none", reason, "observe"),
+            )
+        self.assertEqual(
+            (row["control"], row["effective"], row["miss"]), (control, "none", False)
+        )
+        self.assertNotIn("send_ms", row)
+        self.assertNotIn("send_c", row)
+        self.assertFalse(self.rows("attempts"))
+        self.assertFalse(self.rows("sends"))
+        self.assertFalse(any(call[:2] == ("agent", "send") for call in self.calls))
+
+    def test_size_and_modes(self):
+        settings = self.claude / "settings.json"
+        settings.touch()
+        os.utime(settings, ns=(START, START + 1))
+        for size in (100, 500000):
+            with self.db:
+                self.db.execute(
+                    """update journal_items set payload_json=json_set(
+                    payload_json,'$.body.contextUsage.used.usedTokens',?)""",
+                    (size,),
+                )
+            for options in ({}, ENABLED):
+                self.assertEqual(self.tick(**options), 0)
+                self.held()
+        self.path.unlink()
+        for options in ({}, ENABLED):
+            self.assertEqual(self.tick(**options), 0)
+            self.held("prefix_unknown")
+
+    def recheck(self, change):
+        self.calls.clear()
+
+        def cli(*args):
+            if args == ("agent", "list") and args in self.calls:
+                change()
+            return TickFixture.cli(self, *args)
+
+        self.cli = cli
+        self.assertEqual(self.tick(**ENABLED), 0)
+
+    def test_late_change_and_missing(self):
+        settings = self.claude / "settings.json"
+        self.recheck(settings.touch)
+        self.held()
+        settings.unlink()
+        self.recheck(self.path.unlink)
+        self.held("prefix_unknown")
+
+    def test_new_turn_completion_worktree_or_epoch(self):
+        for field, value in (
+            ("item_id", "old"),
+            ("turn_completed_at", UPDATED + 1),
+            ("worktreeId", "other"),
+            ("epoch", "new"),
+        ):
+
+            def change():
+                if field == "worktreeId":
+                    self.agents = [dict(self.agent, worktreeId=value)]
+                else:
+                    table = (
+                        "journal_chat_state" if field == "epoch" else "journal_items"
+                    )
+                    with self.db:
+                        self.db.execute(f"update {table} set {field}=?", (value,))
+
+            self.recheck(change)
+            self.assertEqual(self.rows()[-1]["result"], "changed")
+            self.assertEqual(self.rows("attempts"), [])
+            self.agents = [self.agent]
+            with self.db:
+                self.db.execute(
+                    "update journal_items set item_id=?,turn_completed_at=?",
+                    (ITEM, UPDATED),
+                )
+
+    def test_controls_roles_and_safety(self):
+        (self.claude / "settings.json").touch()
+        self.bots = [dict(name="bot", paused=False)]
+        for options in ({}, ENABLED):
+            self.tick(**options)
+            self.held()
+            self.assertEqual(self.observations()[-1]["role"], "home")
+        self.bots = []
+        with self.org:
+            self.org.execute("insert into runs values('run',?)", (SID,))
+            self.org.execute(
+                "insert into dispatch_contexts values('d','run','worker','dispatched',1)"
+            )
+        self.workers = [
+            dict(
+                dispatchId="d",
+                runId="run",
+                dispatchStatus="dispatched",
+                projection=dict(liveness=dict(verdict="live"), outcome="in_progress"),
+            )
+        ]
+        for options in ({}, ENABLED):
+            self.tick(**options)
+            self.held()
+            self.assertEqual(self.observations()[-1]["role"], "waiting")
+        with self.db:
+            self.db.execute(
+                """insert into journal_items values
+                (?,?,'mark','status',null,1,0,null,?,?)""",
+                (
+                    SID,
+                    EPOCH,
+                    json.dumps(
+                        dict(observedAt=UPDATED + 1, body=dict(compaction=True))
+                    ),
+                    NOW,
+                ),
+            )
+        for options in ({}, ENABLED):
+            self.tick(**options, always=[SID])
+            self.held(control="always")
+            self.assertTrue(self.observations()[-1]["compacted"])
+        self.tick(**ENABLED, always=[SID], exclude=[SID])
+        self.assertEqual(self.observations()[-1]["control"], "excluded")
+        pulse = self.root / ".workbench/coordinate/pulse.state.json"
+        pulse.parent.mkdir(parents=True)
+        pulse.write_text(
+            json.dumps(dict(pid=os.getpid(), status="running", run_id="run"))
+        )
+        self.tick(**ENABLED, always=[SID])
+        self.assertEqual(self.observations()[-1]["control"], "coord_pulse")
+        pulse.unlink()
+        with self.db:
+            self.db.execute(
+                "update journal_items set turn_completed_at=? where kind='turn'",
+                (NOW - 3600000,),
+            )
+        self.tick(**ENABLED, always=[SID])
+        self.assertEqual(self.observations()[-1]["safety"], "unsafe_c")
+        self.assertEqual(self.rows()[-1]["reason"], "compacted")
+        self.assertFalse(self.rows("attempts"))
+
+    def test_window_expires_during_second_read(self):
+        original = json.loads
+        reads = 0
+
+        def slow(line, **options):
+            nonlocal reads
+            data = original(line, **options)
+            if data == self.mark:
+                reads += 1
+                if reads == 2:
+                    self.now = UPDATED + 59 * 60000
+            return data
+
+        with patch("json.loads", slow):
+            self.assertEqual(self.tick(**ENABLED), 0)
+        self.assertEqual(self.observations()[-1]["result"], "expired")
+        self.assertEqual(self.observations()[-1]["send_ms"], UPDATED + 59 * 60000)
+        self.assertFalse(self.rows("attempts"))
+
+    def submit(self, *args):
+        if args[:2] == ("agent", "send"):
+            self.calls.append(args)
+            sid = args[2].split(":")[1]
+            with self.db:
+                self.db.execute(
+                    "insert into journal_submission_attempts values (?,?,?,?,?,0)",
+                    (sid, EPOCH, "op", "msg", NOW),
+                )
+                self.db.execute(
+                    """insert into journal_items values
+                    (?,?,'msg','message','user',1,0,null,'{}',?)""",
+                    (sid, EPOCH, NOW),
+                )
+                self.db.execute(
+                    """insert into journal_items values
+                    (?,?,'ping','turn',null,1,0,?,'{"body":{"userItemId":"msg"}}',?)""",
+                    (sid, EPOCH, NOW, NOW),
+                )
+            return dict(
+                receipt=dict(
+                    kind="chat",
+                    orcaSessionId=sid,
+                    requestId=sid,
+                    delivery="admitted_submitted",
+                    chat=dict(sessionId=sid, epoch=EPOCH, operationId="op"),
+                )
+            )
+        if args[:2] == ("agent", "wait"):
+            self.calls.append(args)
+            return dict(
+                orcaSessionId=args[2],
+                requestId=args[2],
+                status="done",
+                turn="own",
+                outcome="success",
+            )
+        return TickFixture.cli(self, *args)
+
+    def test_restart_and_duplicate(self):
+        settings = self.claude / "settings.json"
+        settings.touch()
+        os.utime(settings, ns=(START, START + 1))
+        self.write(
+            self.mark,
+            dict(
+                self.mark,
+                timestamp="2023-11-14T22:13:21Z",
+                attachment=dict(type="instructions", reason="session_start"),
+            ),
+        )
+        self.cli = self.submit
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.rows()[-1]["reason"], "recent")
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assertEqual(self.rows()[-1]["result"], "sent")
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assertEqual(self.rows()[-1]["result"], "duplicate")
+        self.assertEqual(len(self.rows("attempts")), 1)
+
+    def test_late_hold_preserves_budget(self):
+        for i in range(11):
+            sid = f"sample-{i}"
+            self.agents.append(dict(self.agent, orcaSessionId=sid))
+            with self.db:
+                self.db.execute(
+                    "insert into journal_chat_state values (?,?)", (sid, EPOCH)
+                )
+                self.db.execute(
+                    """insert into journal_items select ?,epoch,'old',kind,message_role,
+                    root,hidden,turn_completed_at,payload_json,sequence from journal_items
+                    where session_id=?""",
+                    (sid, SID),
+                )
+
+        def cli(*args):
+            if args == ("agent", "list") and args in self.calls:
+                (self.claude / "settings.json").touch()
+            return self.submit(*args)
+
+        self.cli = cli
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assertEqual(self.rows()[0]["reason"], "prefix_changed")
+        self.assertEqual(self.rows()[-1]["result"], "limit")
+        self.assertEqual(len(self.rows("attempts")), 10)
+        self.assertEqual(len(self.rows("sends")), 10)
+        self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), 10)
+
+    def test_legacy_bypasses_missing_source_in_both_modes(self):
+        self.identify("old-format")
+        self.path.unlink()
+        self.cli = self.submit
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.rows()[-1]["reason"], "recent")
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assertEqual(self.rows()[-1]["result"], "sent")
+
+    def test_other_providers_and_unconfirmed(self):
+        self.path.unlink()
+        for provider in ("codex", "antigravity"):
+            self.agent["agent"] = provider
+            self.assertEqual(self.tick(**ENABLED), 0)
+            self.assertEqual(self.rows()[-1]["reason"], "recent")
+        self.agent["agent"] = "claude"
+        with closing(k.ledger(self.state / "keeper.sqlite3")) as db, db:
+            db.execute(
+                "insert into attempts values(?,?,?,'unknown','req',null,null,null)",
+                (SID, EPOCH, UPDATED),
+            )
+        self.cli = self.submit
+        self.assertEqual(self.tick(**ENABLED, always=[SID]), 2)
+        self.assertEqual(self.rows()[-1]["reason"], "receipt_unknown")
+        self.assertIn(("agent", "wait", "req", "--timeout", "1"), self.calls)
+        self.assertFalse(any(c[:2] == ("agent", "send") for c in self.calls))
+
+
+class Command(PrefixFixture):
+    def invoke(self, *args):
+        output = io.StringIO()
+        argv = [
+            "keeper.py",
+            "--orca-dir",
+            str(self.root),
+            "--state-dir",
+            str(self.state),
+            "--config",
+            str(self.config),
+            *map(str, args),
+        ]
+        mask = os.umask(0o077)
+        try:
+            with (
+                patch.object(sys, "argv", argv),
+                redirect_stdout(output),
+                redirect_stderr(output),
+                patch("time.time_ns", return_value=NOW * 1000000),
+                patch.object(k, "orca", lambda *cmd, command: self.cli(*cmd)),
+            ):
+                try:
+                    code = k.main()
+                except SystemExit as exc:
+                    code = exc.code
+        finally:
+            os.umask(mask)
+        for secret in (UUID, str(self.root), "SECRET", "private-input"):
+            self.assertNotIn(secret.lower(), output.getvalue().lower())
+        return code
+
+    def setUp(self):
+        super().setUp()
+        self.config = self.root / "config.json"
+        self.config.write_text("{}")
+
+    def test_independent_defaults_and_overrides(self):
+        self.user.write_text('{"mcpServers":{"test":"private-input"}}')
+        other = self.root / "private-input"
+        missing = self.root / "absent"
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.rows()[-1]["reason"], "prefix_changed")
+        self.assertEqual(self.invoke("--claude-json", missing), 0)
+        self.assertEqual(self.rows()[-1]["reason"], "recent")
+        self.assertEqual(self.invoke("--claude-dir", missing), 0)
+        self.assertEqual(self.rows()[-1]["reason"], "prefix_unknown")
+        self.claude.rename(other)
+        self.assertEqual(self.invoke("--claude-dir", other), 0)
+        self.assertEqual(self.rows()[-1]["reason"], "prefix_changed")
+        self.assertEqual(
+            self.invoke("--claude-dir", other, "--claude-json", missing), 0
+        )
+        self.assertEqual(self.rows()[-1]["reason"], "recent")
+        for option in ("--claude-dir", "--claude-json"):
+            self.assertEqual(self.invoke(option, "private-input"), 2)
+        self.assertEqual(len(self.rows()), 5)
+
+    def test_private_inputs_and_v1(self):
+        self.config.write_text(json.dumps(ENABLED))
+        self.write(
+            self.mark, dict(type="message", sessionId=UUID, text="private-input")
+        )
+        user = self.root / "private-input"
+        user.write_text('{"mcpServers":{"test":"SECRET"}}')
+        inputs = (
+            self.path,
+            user,
+            self.config,
+            self.root / "agent-session-domain.db",
+            self.root / "orchestration.db",
+        )
+        before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in inputs]
+        self.assertEqual(self.invoke("--claude-json", user), 0)
+        self.assertEqual(
+            before, [(p.read_bytes(), p.stat().st_mtime_ns) for p in inputs]
+        )
+        self.assertEqual(self.rows()[-1]["reason"], "prefix_changed")
+        self.assertEqual(
+            set(self.observations()[-1]),
+            set(
+                "tick_ms at_ms hint in_window session_id epoch updated_ms state role provider a b c "
+                "compacted mark_ms streak action reason control effective miss result warning safety".split()
+            ),
+        )
+        with closing(sqlite3.connect(self.state / "keeper.sqlite3")) as db:
+            self.assertEqual(db.execute("pragma user_version").fetchone(), (1,))
+            for table, names, required, keys in (
+                (
+                    "decisions",
+                    "at_ms session_id epoch updated_ms state age_min work_min action reason compact_allowed result",
+                    0,
+                    0,
+                ),
+                (
+                    "attempts",
+                    "session_id epoch updated_ms result request op delivery turn_id",
+                    0,
+                    3,
+                ),
+                ("sends", "session_id epoch message_id sent_ms kind", 1, 3),
+            ):
+                columns = db.execute(f"pragma table_info({table})").fetchall()
+                self.assertEqual(
+                    [(c[1], c[3], c[4], c[5]) for c in columns],
+                    [
+                        (name, required, None, i if i <= keys else 0)
+                        for i, name in enumerate(names.split(), 1)
+                    ],
+                )
+            output = (
+                "\n".join(db.iterdump()) + (self.state / "stage1.jsonl").read_text()
+            )
+        for secret in (UUID, str(self.root), "SECRET", "private-input"):
+            self.assertNotIn(secret.lower(), output.lower())
+        self.assertEqual(self.rows("attempts"), [])
+        self.assertEqual(self.rows("sends"), [])
