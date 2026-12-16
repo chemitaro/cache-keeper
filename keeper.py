@@ -1,4 +1,4 @@
-"""One local cache-keeper tick. All timestamps are Unix milliseconds."""
+"""Local cache-keeper ticks. All timestamps are Unix milliseconds."""
 
 import argparse
 import fcntl
@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -421,10 +422,7 @@ class Decisions:
             print(line, file=self.records, flush=True)
 
 
-def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
-         scheduled_ms=None, tick_ms=None):
-    if tick_ms is None:
-        tick_ms = clock()
+def private_state(state):
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if (
         state.is_symlink()
@@ -432,6 +430,13 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
         or state.stat().st_mode & 0o077
     ):
         raise ValueError("private directory required")
+
+
+def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
+         scheduled_ms=None, tick_ms=None):
+    if tick_ms is None:
+        tick_ms = clock()
+    private_state(state)
     with ExitStack() as stack:
         lock = stack.enter_context((state / "tick.lock").open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1120,9 +1125,36 @@ def run_once(args, state, cli, clock, **times):
         return 1
 
 
+def wall_ms():
+    return time.time_ns() // 1_000_000
+
+
+def daemon(args, state):
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    private_state(state)
+    with (state / "daemon.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 75
+        previous = signal.signal(signal.SIGTERM, stop)
+        try:
+            events = ScheduleLog(args, state, wall_ms)
+            schedule(wall_ms, time.sleep, events.run, events.skip, lambda: stopping)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+    return 0
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
+    parser.add_argument("--daemon", action="store_true")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--orca-cli", default=DEFAULT_CLI)
     parser.add_argument("--orca-dir", type=Path)
@@ -1131,7 +1163,13 @@ def main():
     parser.add_argument("--claude-json", type=absolute_path)
     args = parser.parse_args()
     state = args.state_dir or Path.home() / ".local/state/cache-keeper"
-    return run_once(args, state, Cli(args.orca_cli), lambda: time.time_ns() // 1_000_000)
+    if args.daemon:
+        try:
+            return daemon(args, state)
+        except Exception:
+            print("cache-keeper: daemon unavailable", file=sys.stderr)
+            return 1
+    return run_once(args, state, Cli(args.orca_cli), wall_ms)
 
 
 if __name__ == "__main__":

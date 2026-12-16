@@ -1,6 +1,8 @@
+import fcntl
 import io
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -190,6 +192,17 @@ class Batch(Fixture):
         times = iter([NOW, UPDATED + 52 * 60000, UPDATED + 59 * 60000])
         self.periodic(clock=times.__next__)
         self.assertEqual([r["action"] for r in self.observations()], ["none", "miss"])
+
+    def test_interruption_at_last_check_creates_no_reservation(self):
+        def interrupt(*args):
+            if args == ("agent", "list") and args in self.calls:
+                raise KeyboardInterrupt
+            return self.cli(*args)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.periodic(ENABLED, interrupt)
+        self.assertEqual(self.rows("attempts"), [])
+        self.assertFalse(any(args[1] == "send" for args in self.calls))
 
     def test_interrupt_after_reservation_and_no_replay(self):
         self.agents.insert(0, dict(self.agent, orcaSessionId="other"))
@@ -385,3 +398,151 @@ class Events(Fixture):
         log.run(600000, 600000)
         self.assertEqual([r.get("exit_code") for r in self.events()], [None, 1, None, 64])
         self.assertNotIn("SECRET", str(self.events()) + sys.stderr.getvalue())
+
+
+class Daemon(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.first = NOW - 200000
+        self.wall = self.first - 1
+        self.config = self.root / "config.json"
+        self.config.write_text("{}")
+        self.path = self.state / "schedule.jsonl"
+        self.use(patch.dict(os.environ, HOME=str(self.root)))
+        self.use(patch("sys.stderr", io.StringIO()))
+        self.use(patch("time.time_ns", lambda: self.wall * 1_000_000))
+        self.use(patch("time.monotonic_ns", lambda: self.wall * 1_000_000))
+        self.use(patch("subprocess.run", side_effect=self.command))
+        self.addCleanup(os.umask, os.umask(0o077))
+
+    def command(self, argv, **kwargs):
+        args = tuple(argv[1:-3])
+        if args[1] == "send":
+            self.calls.append(args)
+            raise subprocess.TimeoutExpired(argv, 15)
+        return Budget.response(self.cli(*args))
+
+    def invoke(self, sleep, *options):
+        argv = ["keeper.py", "--daemon", "--state-dir", str(self.state),
+                "--orca-dir", str(self.root), *options]
+        with patch.object(sys, "argv", argv), patch("time.sleep", sleep):
+            return k.main()
+
+    def events(self):
+        return [json.loads(line) for line in self.path.read_text().splitlines()]
+
+    def stop(self):
+        handler = signal.getsignal(signal.SIGTERM)
+        self.assertTrue(callable(handler))
+        handler(signal.SIGTERM, None)
+
+    def test_wait_stop_and_release(self):
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def wait(seconds):
+            self.assertEqual(seconds, 0.001)
+            self.stop()
+
+        self.assertEqual(self.invoke(wait), 0)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.calls, [])
+        with (self.state / "daemon.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.invoke(wait), 75)
+
+    def test_reload_and_recovery(self):
+        self.agent["updatedAt"] = self.first - 55 * 60000
+        configs = iter([json.dumps(ENABLED), '{"send":false}', 'SECRET', '{}'])
+
+        def wait(seconds):
+            value = next(configs, None)
+            if value is None:
+                self.stop()
+                return
+            self.config.write_text(value)
+            self.wall += 1 if self.wall < self.first else 300000
+            self.agent["updatedAt"] = self.wall - 55 * 60000
+            with (self.state / "tick.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        self.assertEqual(self.invoke(wait, "--config", str(self.config)), 0)
+        events = self.events()
+        self.assertEqual([e["exit_code"] for e in events[1::2]], [2, 2, 64, 2])
+        self.assertEqual([e["cli_calls"] for e in events[1::2]], [5, 4, 0, 4])
+        self.assertEqual(sum(a[1] == "send" for a in self.calls), 1)
+        self.assertEqual([r["hint"] for r in self.observations()], [None, True, True])
+        self.assertNotIn("SECRET", str(events) + sys.stderr.getvalue())
+
+    def test_lock_source_failure_then_observe_and_overrun(self):
+        self.state.mkdir(mode=0o700)
+        self.config.write_text(json.dumps(ENABLED))
+        waits = iter([1, 300000, 300000])
+        lock = (self.state / "tick.lock").open("a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def wait(seconds):
+            self.wall += next(waits)
+            if self.wall > self.first:
+                lock.close()
+
+        def command(argv, **kwargs):
+            if self.wall == self.first + 300000:
+                raise OSError("SECRET")
+            if argv[2] == "read":
+                self.wall += 471000
+                self.stop()
+            return self.command(argv, **kwargs)
+
+        with patch("subprocess.run", side_effect=command):
+            self.assertEqual(self.invoke(wait), 0)
+        events = self.events()
+        self.assertEqual([e["exit_code"] for e in events if e["event"] == "finish"], [75, 1, 0])
+        self.assertEqual(events[-2]["duration_ms"], 471000)
+        self.assertEqual(events[-1], dict(event="skip", reason="overrun", count=1,
+                                         scheduled_ms=self.first + 900000))
+        self.assertNotIn("SECRET", sys.stderr.getvalue())
+
+    def test_record_failure_or_unexpected_error_is_fatal(self):
+        self.path.mkdir(parents=True)
+        self.state.chmod(0o700)
+
+        def wait(seconds):
+            self.wall += 1
+
+        self.assertEqual(self.invoke(wait), 1)
+        self.assertEqual(self.calls, [])
+        self.path.rmdir()
+        self.wall = self.first - 1
+        with patch("subprocess.run", side_effect=RuntimeError("SECRET")):
+            self.assertEqual(self.invoke(wait), 1)
+        self.assertEqual([r["event"] for r in self.events()], ["start"])
+        self.assertEqual(sys.stderr.getvalue(), "cache-keeper: daemon unavailable\n" * 2)
+
+    def test_twelve_real_ticks_share_actual_start_and_keep_window(self):
+        self.agent["updatedAt"] = self.first - 52 * 60000
+        starts = []
+
+        def wait(seconds):
+            self.wall += round(seconds * 1000)
+            if self.wall % 300000 == 0 and len(starts) % 2:
+                self.wall += 5000
+
+        def command(argv, **kwargs):
+            if argv[2] == "worker-list":
+                starts.append(self.wall)
+                self.wall += 5000 if len(starts) % 2 else 45000
+                if len(starts) == 12:
+                    self.stop()
+            return self.command(argv, **kwargs)
+
+        with patch("subprocess.run", side_effect=command):
+            self.assertEqual(self.invoke(wait), 0)
+        rows = self.observations()
+        self.assertEqual([r["scheduled_ms"] for r in rows], [self.first + i * 300000 for i in range(12)])
+        self.assertEqual([r["tick_ms"] for r in rows], starts)
+        self.assertEqual([e["tick_ms"] for e in self.events()[::2]], starts)
+        self.assertEqual([e["duration_ms"] for e in self.events()[1::2]], [5000, 45000] * 6)
+        self.assertEqual([r["in_window"] for r in rows], [False, True] + [False] * 10)
+        self.assertTrue(all(b["at_ms"] - a["at_ms"] < 360000 for a, b in zip(rows, rows[1:])))

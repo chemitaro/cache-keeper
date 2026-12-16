@@ -691,8 +691,11 @@ class Tick(TickFixture):
         job = plistlib.loads(
             (folder / "com.chemitaro.cache-keeper.plist.template").read_bytes()
         )
-        self.assertEqual(job["StartInterval"], 300)
-        self.assertEqual(job["ProgramArguments"][-2], "--config")
+        self.assertIs(job["KeepAlive"], True)
+        self.assertEqual(job["ProcessType"], "Standard")
+        self.assertNotIn("StartInterval", job)
+        self.assertNotIn("StartCalendarInterval", job)
+        self.assertEqual(job["ProgramArguments"][-3:], ["--config", "__CONFIG__", "--daemon"])
         self.agents = []
         for i in range(11):
             sid = f"sample-{i}"
@@ -1151,7 +1154,10 @@ class Distribution(unittest.TestCase):
             out = home / ".config/cache-keeper/com.chemitaro.cache-keeper.plist"
             job = plistlib.loads(out.read_bytes())
             self.assertEqual(job["Label"], "com.chemitaro.cache-keeper")
-            self.assertEqual(job["StartInterval"], 300)
+            self.assertIs(job["KeepAlive"], True)
+            self.assertEqual(job["ProcessType"], "Standard")
+            self.assertNotIn("StartInterval", job)
+            self.assertNotIn("StartCalendarInterval", job)
             self.assertEqual(
                 job["ProgramArguments"],
                 [
@@ -1160,6 +1166,7 @@ class Distribution(unittest.TestCase):
                     str(FOLDER.resolve() / "keeper.py"),
                     "--config",
                     str(config),
+                    "--daemon",
                 ],
             )
             self.assertTrue(all(Path(a).is_absolute() for a in job["ProgramArguments"][::2]))
