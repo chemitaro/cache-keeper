@@ -401,7 +401,28 @@ def check_prefix(latest, worktree, now, claude_dir, claude_json):
     return prefix_changes(prefix_start(latest, worktree, directory, now), directory, user)
 
 
-def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
+INSERT_DECISION = "insert into decisions values(?,?,?,?,?,?,?,?,?,?,?)"
+
+
+class Decisions:
+    def __init__(self, log, records):
+        self.log = log
+        self.records = records
+        self.pending = {}
+
+    def flush(self):
+        if not self.pending:
+            return
+        # Detach before writing so cleanup never replays a failed batch.
+        batch, self.pending = self.pending, {}
+        with self.log:
+            self.log.executemany(INSERT_DECISION, (row for row, _ in batch.values()))
+        for _, line in batch.values():
+            print(line, file=self.records, flush=True)
+
+
+def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
+         scheduled_ms=None):
     tick_ms = clock()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if (
@@ -419,6 +440,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
         records = stack.enter_context(
             (state / "stage1.jsonl").open("a", encoding="utf-8")
         )
+        decisions = Decisions(log, records)
+        stack.callback(decisions.flush)
         active = workers(cli)
         bots = bot_chats(cli)
         agents = cli("agent", "list")
@@ -445,6 +468,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
             ):
                 continue
             sid = a["orcaSessionId"]
+            if sid in decisions.pending:
+                decisions.flush()
             updated = a.get("updatedAt")
             now = clock()
             valid = type(updated) is int and 0 < updated <= now
@@ -530,6 +555,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
             if warning == "unavailable":
                 safety = "worker_unknown"
             check = {}
+            sending = False
             if effective == "wake" and safety == "ok" and a["agent"] == "claude":
                 hold = check_prefix(
                     chat.latest, a.get("worktreeId"), now, claude_dir, claude_json
@@ -548,6 +574,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
                 if budget == 0:
                     result = "limit"
                 else:
+                    decisions.flush()
+                    sending = True
                     try:
                         result = send(
                             log,
@@ -572,22 +600,11 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
                         result = "observe"
                     elif result not in ("changed", "duplicate", "expired", "unsafe_c"):
                         budget -= 1
-            with log:
-                log.execute(
-                    "insert into decisions values(?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        now,
-                        sid,
-                        epoch,
-                        updated,
-                        chat.state,
-                        chat.age,
-                        chat.work,
-                        *choice,
-                        False,
-                        result,
-                    ),
-                )
+            row = (now, sid, epoch, updated, chat.state, chat.age, chat.work,
+                   *choice, False, result)
+            if scheduled_ms is None:
+                with log:
+                    log.execute(INSERT_DECISION, row)
             hint = (
                 compact_hint(cli, sid)
                 if not config.get("send") and chat.state == "done" and not chat.paused
@@ -621,7 +638,13 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
                 safety=safety,
                 **check,
             )
-            print(json.dumps(record, allow_nan=False), file=records, flush=True)
+            line = json.dumps(record, allow_nan=False)
+            if scheduled_ms is None:
+                print(line, file=records, flush=True)
+            else:
+                decisions.pending[sid] = (row, line)
+                if sending or len(decisions.pending) == 32:
+                    decisions.flush()
         return exit_code
 
 

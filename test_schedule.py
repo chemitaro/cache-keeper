@@ -160,3 +160,96 @@ class Budget(Fixture):
         with self.assertRaises(k.BudgetExhausted):
             k.tick(self.root, self.state, ENABLED, k.Cli(), lambda: NOW)
         self.assertEqual(self.run_cli.call_count, 3)
+
+
+class Batch(Fixture):
+    def periodic(self, config=None, cli=None, clock=lambda: NOW):
+        return k.tick(self.root, self.state, config or {}, cli or self.cli, clock,
+                      scheduled_ms=NOW)
+
+    def test_two_hundred_in_order(self):
+        self.agents = [dict(self.agent, orcaSessionId=str(i)) for i in range(200)]
+        statements = []
+        ledger = k.ledger
+
+        def trace(path):
+            db = ledger(path)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(k, "ledger", trace):
+            self.assertEqual(self.periodic(), 0)
+        self.assertEqual(statements.count("COMMIT"), 7)
+        for rows in (self.rows(), self.observations()):
+            self.assertEqual([r["session_id"] for r in rows], list(map(str, range(200))))
+
+    def test_repeated_chat_sees_early_before_miss(self):
+        self.agents *= 2
+        times = iter([NOW, UPDATED + 52 * 60000, UPDATED + 59 * 60000])
+        self.periodic(clock=times.__next__)
+        self.assertEqual([r["action"] for r in self.observations()], ["none", "miss"])
+
+    def test_interrupt_after_reservation_and_no_replay(self):
+        self.agents.insert(0, dict(self.agent, orcaSessionId="other"))
+
+        def interrupt(*args):
+            if args[1] == "send":
+                self.assertEqual(len(self.rows()), 1)
+                self.assertEqual(len(self.observations()), 1)
+                self.assertEqual(self.rows("attempts")[0]["result"], "unknown")
+                raise KeyboardInterrupt
+            return self.cli(*args)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.periodic(ENABLED, interrupt)
+        self.assertEqual(self.periodic(ENABLED), 2)
+        self.assertEqual(len(self.rows("attempts")), 1)
+
+    def test_send_limit_and_immediate_decisions(self):
+        for i in range(10):
+            sid = str(i)
+            self.agents.append(dict(self.agent, orcaSessionId=sid))
+            self.db.execute("insert into journal_chat_state values (?,?)", (sid, EPOCH))
+            self.db.execute("""insert into journal_items select ?,epoch,item_id,kind,
+                message_role,root,hidden,turn_completed_at,payload_json,sequence
+                from journal_items where session_id=?""", (sid, SID))
+        self.db.commit()
+        sent = []
+
+        def submit(*args):
+            if args[1] == "send":
+                self.assertEqual(len(self.rows()), len(sent))
+                sent.append(args)
+                raise TimeoutError
+            return self.cli(*args)
+
+        self.assertEqual(self.periodic(ENABLED, submit), 2)
+        self.assertEqual(len(sent), 10)
+        self.assertEqual([r["result"] for r in self.observations()], ["unknown"] * 10 + ["limit"])
+
+    def test_partial_batch_on_budget_and_no_transaction_during_read(self):
+        self.agents.append(dict(self.agent, orcaSessionId="second"))
+
+        def read(*args):
+            if args[1] == "read" and "second" in args[2]:
+                with sqlite3.connect(self.state / "keeper.sqlite3", timeout=0) as other:
+                    other.execute("begin immediate")
+                raise k.BudgetExhausted
+            return self.cli(*args)
+
+        with self.assertRaises(k.BudgetExhausted):
+            self.periodic(cli=read)
+        self.assertEqual([r["session_id"] for r in self.observations()], [SID])
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_failed_batch_is_not_replayed(self):
+        self.agents = [dict(self.agent, orcaSessionId=str(i)) for i in range(40)]
+        self.state.mkdir(mode=0o700)
+        with k.ledger(self.state / "keeper.sqlite3") as log:
+            log.execute("""create trigger stop before insert on decisions
+                when new.session_id='12' begin select raise(abort,'stop'); end""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.periodic()
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.observations(), [])
+        self.assertEqual(sum(args[1] == "read" for args in self.calls), 32)
