@@ -422,8 +422,9 @@ class Decisions:
 
 
 def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
-         scheduled_ms=None):
-    tick_ms = clock()
+         scheduled_ms=None, tick_ms=None):
+    if tick_ms is None:
+        tick_ms = clock()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if (
         state.is_symlink()
@@ -638,6 +639,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 safety=safety,
                 **check,
             )
+            if scheduled_ms is not None:
+                record["scheduled_ms"] = scheduled_ms
             line = json.dumps(record, allow_nan=False)
             if scheduled_ms is None:
                 print(line, file=records, flush=True)
@@ -1054,16 +1057,36 @@ def absolute_path(value):
     return path
 
 
-def main():
-    os.umask(0o077)
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=Path)
-    parser.add_argument("--orca-cli", default=DEFAULT_CLI)
-    parser.add_argument("--orca-dir", type=Path)
-    parser.add_argument("--state-dir", type=Path)
-    parser.add_argument("--claude-dir", type=absolute_path)
-    parser.add_argument("--claude-json", type=absolute_path)
-    args = parser.parse_args()
+class ScheduleLog:
+    def __init__(self, args, state, clock):
+        self.args = args
+        self.state = state
+        self.clock = clock
+
+    def write(self, event, **fields):
+        with (self.state / "schedule.jsonl").open("a", encoding="utf-8") as stream:
+            print(json.dumps(dict(event=event, **fields)), file=stream, flush=True)
+
+    def skip(self, scheduled_ms, count, reason):
+        self.write("skip", scheduled_ms=scheduled_ms, count=count, reason=reason)
+
+    def run(self, scheduled_ms, tick_ms):
+        start = time.monotonic_ns()
+        times = dict(scheduled_ms=scheduled_ms, tick_ms=tick_ms)
+        self.write("start", **times)
+        cli = Cli(self.args.orca_cli)
+        code = run_once(self.args, self.state, cli, self.clock, **times)
+        end = self.clock()
+        duration = time.monotonic_ns() - start
+        self.write(
+            "finish", **times, duration_ms=duration // 1_000_000, exit_code=code,
+            cli_calls=cli.calls, cli_ms=cli.elapsed_ns // 1_000_000,
+            retries=cli.retries, budget_exhausted=cli.exhausted,
+        )
+        return end
+
+
+def run_once(args, state, cli, clock, **times):
     try:
         config = load_config(args.config)
     except (ValueError, OSError):
@@ -1073,12 +1096,13 @@ def main():
     try:
         return tick(
             args.orca_dir or home / "Library/Application Support/Orca",
-            args.state_dir or home / ".local/state/cache-keeper",
+            state,
             config,
-            Cli(args.orca_cli),
-            lambda: time.time_ns() // 1000000,
+            cli,
+            clock,
             args.claude_dir,
             args.claude_json,
+            **times,
         )
     except BlockingIOError:
         return 75
@@ -1094,6 +1118,20 @@ def main():
     ):
         print("cache-keeper: source or storage unavailable", file=sys.stderr)
         return 1
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--orca-cli", default=DEFAULT_CLI)
+    parser.add_argument("--orca-dir", type=Path)
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--claude-dir", type=absolute_path)
+    parser.add_argument("--claude-json", type=absolute_path)
+    args = parser.parse_args()
+    state = args.state_dir or Path.home() / ".local/state/cache-keeper"
+    return run_once(args, state, Cli(args.orca_cli), lambda: time.time_ns() // 1_000_000)
 
 
 if __name__ == "__main__":

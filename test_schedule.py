@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import keeper as k
@@ -312,3 +313,75 @@ class Clock(unittest.TestCase):
             self.assertTrue(left + 1 <= right < left + 1 + 360000)
         for age, expected in ((53, "wake"), (59, "miss")):
             self.assertEqual(k.decide(k.Chat(SID, "done", age, work=1)).action, expected)
+
+
+class Events(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.state.mkdir(mode=0o700)
+        self.use(patch.dict(os.environ, HOME=str(self.root)))
+        self.use(patch("sys.stderr", io.StringIO()))
+        self.args = SimpleNamespace(config=None, orca_cli="fake", orca_dir=self.root,
+                                    claude_dir=None, claude_json=None)
+        self.ns = 0
+        self.use(patch("time.monotonic_ns", lambda: self.ns))
+        self.run_cli = self.use(patch("subprocess.run", side_effect=self.run_command))
+
+    def run_command(self, argv, **kwargs):
+        self.ns += 1_900_000
+        return Budget.response(self.cli(*argv[1:-3]))
+
+    def events(self):
+        return [json.loads(line) for line in (self.state / "schedule.jsonl").read_text().splitlines()]
+
+    def test_empty_and_failed_read(self):
+        log = k.ScheduleLog(self.args, self.state, lambda: 350000)
+        self.agents = []
+        self.assertEqual(log.run(300000, 301000), 350000)
+        self.assertEqual(self.events(), [
+            dict(event="start", scheduled_ms=300000, tick_ms=301000),
+            dict(event="finish", scheduled_ms=300000, tick_ms=301000, duration_ms=5,
+                 exit_code=0, cli_calls=3, cli_ms=5, retries=0, budget_exhausted=False),
+        ])
+        self.run_cli.side_effect = subprocess.TimeoutExpired(["SECRET"], 15)
+        log.run(600000, 600000)
+        finish = self.events()[-1]
+        self.assertEqual((finish["exit_code"], finish["cli_calls"], finish["retries"]), (1, 2, 1))
+        self.assertNotIn("SECRET", str(self.events()) + sys.stderr.getvalue())
+
+    def test_mixed_decisions_and_skip(self):
+        self.tick()
+        log = k.ScheduleLog(self.args, self.state, lambda: NOW + 99)
+        log.run(NOW - 200000, NOW)
+        old, new = self.observations()
+        self.assertEqual(new.pop("scheduled_ms"), NOW - 200000)
+        self.assertEqual(new.pop("at_ms"), NOW + 99)
+        self.assertEqual(new["tick_ms"], NOW)
+        self.assertEqual(new.keys(), old.keys() - {"at_ms"})
+        log.skip(NOW + 100000, 2, "overrun")
+        self.assertEqual(self.events()[-1], dict(event="skip", scheduled_ms=NOW + 100000,
+                                                count=2, reason="overrun"))
+
+    def test_start_survives_interruption(self):
+        log = k.ScheduleLog(self.args, self.state, lambda: NOW)
+        self.run_cli.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            log.run(NOW - 200000, NOW)
+        self.assertEqual(self.events(), [dict(event="start", scheduled_ms=NOW - 200000, tick_ms=NOW)])
+
+    def test_budget_exhaustion_and_config_failure(self):
+        log = k.ScheduleLog(self.args, self.state, lambda: NOW)
+
+        def slow(argv, **kwargs):
+            self.ns += 180_000_000_000
+            return self.run_command(argv)
+
+        self.run_cli.side_effect = slow
+        log.run(300000, 300000)
+        finish = self.events()[-1]
+        self.assertEqual((finish["exit_code"], finish["cli_calls"], finish["cli_ms"]), (1, 1, 180001))
+        self.assertIs(finish["budget_exhausted"], True)
+        self.args.config = self.root / "SECRET"
+        log.run(600000, 600000)
+        self.assertEqual([r.get("exit_code") for r in self.events()], [None, 1, None, 64])
+        self.assertNotIn("SECRET", str(self.events()) + sys.stderr.getvalue())
