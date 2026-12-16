@@ -12,6 +12,7 @@ Orca のローカルの会話を定期的に巡回し、プロンプトキャッ
 |---|---|
 | `keeper.py` | 本体。1回の起動で1巡だけ巡回して終了する。標準ライブラリだけを使う |
 | `test_keeper.py` | 合成のデータベースと偽の Orca CLI を使う試験 |
+| `test_prefix_change.py` | 合成の Claude Code の記録と仮の設定ファイルを使う、先頭の変更の検査の試験 |
 | `config.example.json` | 観測専用の設定例 |
 | `com.chemitaro.cache-keeper.plist.template` | 300秒ごとに起動する LaunchAgent のテンプレート |
 | `.github/workflows/tests.yml` | push と pull request で全試験を実行する GitHub Actions |
@@ -22,6 +23,7 @@ Orca のローカルの会話を定期的に巡回し、プロンプトキャッ
 - Python 3.10 以上。Python 付属の SQLite が JSON 関数（`json_extract`）を使えること。
 - 起動中の Orca と、そのローカル CLI（既定は `/Applications/Orca.app/Contents/Resources/bin/orca`）。CLI は `--json --environment local` を付けて引数の配列で直接起動し、15秒で打ち切ります。
 - Orca のデータベース `agent-session-domain.db` と `orchestration.db` を読み取り専用（`mode=ro`）で開きます。
+- Claude Code の設定ディレクトリ（既定 `~/.claude`）と `~/.claude.json` を、先頭の変更の検査のために読み取り専用で参照します。
 - 送信先は Claude Code の会話だけです。
 
 本体は Orca の CLI の JSON 出力と、Orca のデータベースの表・列（`journal_items`、`journal_chat_state`、`journal_submission_attempts`、`journal_send_receipts` など）に依存します。Orca の更新でこれらが変わると、取得や照合に失敗して終了値 `1` または `2` で終わり、送信しません。更新後は手動の観測で結果を確かめてください。
@@ -46,6 +48,7 @@ Orca のローカルの会話を定期的に巡回し、プロンプトキャッ
 - 必要な情報（更新時刻、世代、依頼の情報、a など）が分からなければ判断を保留し、送りません。
 - 同じ世代に未確定の送信が残る会話には送りません。
 - 判断の後に `exclude`、稼働中の定期パルス、`always` の順で最初に当てはまる制御を適用します。前の二つは抑止です。`always` は、窓の中で done、世代と受理が分かっている会話を、圧縮済みでも wake にします。
+- 制御の後も wake で、c の安全確認を通った Claude の会話は、キャッシュの先頭に関わる変更を検査します（後述）。変更があれば `prefix_changed`、確かめられなければ `prefix_unknown` で送りません。`always` でも覆せません。
 
 ### 送信の条件
 
@@ -55,8 +58,47 @@ Orca のローカルの会話を定期的に巡回し、プロンプトキャッ
 - 設定の `send` と `owner_log_ready` が両方とも `true`。
 - `verified` に `"claude"` があり、相手が Claude の会話。
 - c が判断のときと送信の直前の両方で 0 以上60未満。
-- 送信の直前にもう一度、一覧が完全であること、会話が一意で種類・提供元・世代・更新時刻が変わっていないこと、状態が done で b が窓の中にあることを確かめる。
+- 判断のときと送信の直前の両方で、キャッシュの先頭に関わる変更が見つからない。
+- 送信の直前にもう一度、一覧が完全であること、会話が一意で種類・提供元・世代・更新時刻が変わっていないこと、状態が done で b が窓の中にあることを確かめる。最新の完了ターンが判断のときと変わっていれば `changed` で止める。
 - その巡回でまだ10件送っていない。
+
+### キャッシュの先頭の変更
+
+Claude Code は起動時に読み込んだ設定・指示・道具の一覧で会話を続けます。起動後にそれらが変わると、次に起動したときにキャッシュの先頭が変わり、定期連絡だけのために文脈の大半を書き直すことがあります。そこで、最後に確認できる起動より後にファイルが更新されていれば、その会話を起こしません。
+
+基準の起動は次のように求めます。
+
+1. Orca の現世代の、最新の完了したターンの ID が `legacy:claude:<UUID>:…` の形なら、その UUID の Claude Code の記録（`<--claude-dir>/projects/*/<UUID>.jsonl`）をちょうど1件探します。サブエージェントの記録は探しません。
+2. 記録の中で最後の再起動の印（指示の読み込みで `reason` が `session_start`）の時刻を基準にします。なければ最初の指示の読み込みの時刻です。作業場所はその行の `cwd` です。
+
+基準より後に更新時刻（ナノ秒）が進んだものがあれば `prefix_changed` です。同じ時刻は通します。シンボリックリンクはリンク自身と参照先の両方の時刻を見ます。
+
+| 場所 | 調べるもの |
+|---|---|
+| `--claude-dir`（既定 `~/.claude`） | `settings.json`、`settings.local.json`、`CLAUDE.md` |
+| 作業場所 | `CLAUDE.md`、`AGENTS.md`、`.mcp.json`、`.claude/settings.json`、`.claude/settings.local.json`、`.claude/CLAUDE.md` |
+| `--claude-dir/skills` と作業場所の `.claude/skills` | 隠しでない直下のディレクトリごとの `SKILL.md`（ディレクトリがリンクでも）。参照資料やスクリプトは見ない |
+| 自動メモリー | 記録に残る自動メモリーの `MEMORY.md`。なければ記録の隣の `memory/MEMORY.md` |
+| `--claude-json`（既定 `~/.claude.json`） | 全体または作業場所の `mcpServers` が空でないときだけ、ファイル自体の時刻 |
+
+次の場合は `prefix_unknown` で保留します。対応する形のターンで、ID が不正、記録が見つからない・複数ある・壊れている、基準の時刻が不正、作業場所がない、記録に残る自動メモリーが消えた、リンク切れ・権限不足などで読めない場合です。保留はその会話だけで、ほかの会話は通常どおり判断します。変更と読み取りの失敗が両方あれば `prefix_changed` を優先します。
+
+結果は `stage1.jsonl` と台帳の `decisions` の両方に、`action` が `none`、`reason` が `prefix_changed` または `prefix_unknown`、`effective` が `none`、`result` が `observe` で残ります。`control` は適用した制御のまま（`always` など）、元の判断の理由はこの理由で置き換わります。観測だけのときも送信を有効にしたときも同じで、送信の予約も1巡10件の枠の消費もありません。送信の直前の検査で止めた場合も同じ記録になり、`send_ms` と `send_c` は付きません。この理由だけで終了値は変わりません。
+
+#### 検出の限界
+
+- 更新時刻だけで比べます。無関係な編集や `touch` でも止めます。特に MCP の設定があると、`~/.claude.json` は頻繁に書き換わり得るため、止まりやすくなります。
+- 削除、時刻を保った置き換え、起動から最初の記録までの変更、親ディレクトリの指示、外部の MCP サーバー側の変更、ここに挙げていない読み込みは検出しません。
+- ターンの ID が `legacy:claude:` で始まらない従来の形の会話は、記録と結び付けられないため検査せず、従来どおり判断します。この形では変更を検出できません。
+- 起動の印が見つからず古い時刻を基準にすると、変更済みの状態が長く続きます。
+- 検査と送信は不可分ではなく、最後の検査の後の変更は防げません。キャッシュそのものを確かめた結果ではありません。
+
+#### 保留が続くとき
+
+1. `stage1.jsonl` で、その `session_id` の `reason` が `prefix_changed` か `prefix_unknown` かを確かめます。
+2. `prefix_changed` なら、上の表のファイルのうち、最後の起動より後に更新したものがないかを確かめます（`stat -f '%Sm %N' <ファイル>` など）。意図した変更なら、次に起動したときに先頭が変わるのは避けられないので、そのままにします。
+3. 会話を Claude Code で起動し直して再開し、記録に新しい起動の印（`session_start`）が残れば、それ以前の更新だけでは止めなくなります。
+4. `prefix_unknown` が続くなら、`--claude-dir` と `--claude-json` が実際に使っている場所を指しているか、記録や自動メモリーが移動・削除されていないか、権限で読めないものがないかを確かめます。
 
 `owner_log_ready` は、送信記録（`sends`）を読む側の準備ができたことを示す設定です。送信記録を読む仕組みを用意し、後述の「記録の読み方」で確認してから `true` にしてください。
 
@@ -86,9 +128,13 @@ Orca のローカルの会話を定期的に巡回し、プロンプトキャッ
 | `--orca-dir` | `~/Library/Application Support/Orca` | `agent-session-domain.db` と `orchestration.db` の親ディレクトリ |
 | `--state-dir` | `~/.local/state/cache-keeper` | `tick.lock`、`keeper.sqlite3`、`stage1.jsonl` の親ディレクトリ |
 | `--config` | 空の設定（観測だけ） | その JSON だけを読む |
+| `--claude-dir` | `~/.claude` | Claude Code の設定・指示・スキルと `projects` の親ディレクトリ |
+| `--claude-json` | `~/.claude.json` | ユーザーとプロジェクトの MCP 設定を含むファイル |
 
 - `--config` を省いた手動の実行は、送信できる設定ファイルがあっても読まずに観測だけを行います。定期起動の plist は `--config ~/.config/cache-keeper/config.json` の絶対パスを明示します。
-- 指定した値はそのまま使い、失敗しても既定の場所で再試行しません。絶対パスで指定してください。
+- 指定した値はそのまま使い、失敗しても既定の場所で再試行しません。絶対パスで指定してください。`--claude-dir` と `--claude-json` は絶対パスでなければ終了値 `2` で終わります。`--claude-dir` の指定先がなければ、検査する会話は `prefix_unknown` で保留されます。`--claude-json` の指定先がなければ MCP の設定がないものとして扱います。
+- `--claude-dir` と `--claude-json` は別々に既定へ戻ります。Claude Code の設定を既定と違う場所に置いている場合は両方を確かめ、定期起動の plist にも同じ引数を足してください。例：`python3 -B keeper.py --claude-dir /path/to/claude-config --claude-json /path/to/claude.json`
+- Claude の記録や設定の内容、パス、Claude の識別子は記録にも出力にも残しません。
 - `--orca-cli` には信頼できる実行ファイルだけを指定してください。
 - 台帳と排他は状態ディレクトリごとです。同じ Orca を複数の状態ディレクトリから巡回しないでください。記録の読み手にも同じ状態ディレクトリを設定します。
 
