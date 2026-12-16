@@ -1,11 +1,12 @@
 # 記録の評価の手引き
 
-cache-keeper の判断の記録 `stage1.jsonl` と台帳 `keeper.sqlite3` を使って、1週間の動きを評価する手順です。場所は既定で `~/.local/state/cache-keeper/`（`--state-dir` で変えた場合はそのディレクトリ）です。
+cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl`、台帳 `keeper.sqlite3` を使って、1週間の動きと旧版との違いを評価する手順です。場所は既定で `~/.local/state/cache-keeper/`（`--state-dir` で変えた場合はそのディレクトリ）です。
 
 ## 前提
 
 - 記録は巡回ごとに `stage1.jsonl` へ UTF-8 で追記します。1判断1行で、自動では削除しません。本文や CLI の出力は含みません。
-- `stage1.jsonl` と SQLite の台帳は別々に書きます。異常終了した巡回（終了値 `1` など）があれば、件数と末尾の行が完全かを確かめます。
+- `stage1.jsonl` と SQLite の台帳は別々に書きます。異常終了した巡回（終了値 `1` など）があれば、件数と末尾の行が完全かを確かめます。常駐の巡回は判断を最大32件ずつまとめて確定するので、強制終了ではその分の行が欠けることがあります。
+- `schedule.jsonl` は常駐だけが書き、手動の実行や旧版は書きません。
 - 記録や CLI の出力は外部に配布しません。
 
 ## stage1.jsonl の項目
@@ -14,7 +15,8 @@ cache-keeper の判断の記録 `stage1.jsonl` と台帳 `keeper.sqlite3` を使
 
 | 項目 | 意味 |
 |---|---|
-| `tick_ms`、`at_ms`、`updated_ms` | 巡回の開始、判断、会話の最後の更新の時刻 |
+| `tick_ms`、`at_ms`、`updated_ms` | 巡回の実際の開始、判断、会話の最後の更新の時刻 |
+| `scheduled_ms` | 常駐の巡回の予定の時刻（300000の倍数）。手動の実行と旧版の行にはない |
 | `session_id`、`epoch` | 会話（接頭辞なし）と世代。`/clear` をまたいで照合しない |
 | `state` | 会話の状態（`working`、`blocked`、`waiting`、`done`） |
 | `provider` | 提供元（`claude`、`codex`、`antigravity`） |
@@ -43,7 +45,7 @@ cache-keeper の判断の記録 `stage1.jsonl` と台帳 `keeper.sqlite3` を使
 - **抑止と上書き**：`control` がある行で、`wake` → `none` は抑止、`wake` 以外 → `wake` は上書きです。`reason` が `prefix_changed`・`prefix_unknown` の行は `action` も `none` になるので、制御の抑止・上書きに数えず、次の項目で別に数えます。
 - **先頭の変更による保留**：`reason` が `prefix_changed`・`prefix_unknown` の行の数です。会話ごとに続く期間と、`prefix_unknown` の割合も確かめます。`prefix_unknown` が多ければ参照先（`--claude-dir`、`--claude-json`）や記録の形の変化を疑います。`prefix_changed` は設定の無関係な編集でも起き（過剰な抑止）、描き直しの記録だけで基準が進むと設定の変更を見逃します。抽出した会話の内訳を README の「保留が続くとき」の手順で確かめ、説明できない抑止は別に数えます。
 - **完了時計だけ窓内**：`c` は窓内だが `b` は窓の前という行の数です。
-- **巡回の欠落**：`tick_ms` の間隔が起動の間隔より大きく空いていないかを確かめます。
+- **巡回の欠落**：`tick_ms` の間隔が5分より大きく空いていないかを確かめます。常駐では次の「旧版との比較」のスクリプトで、`schedule.jsonl` の飛ばし、予定の空白、終了のない開始を数えます。
 - `open` で `180 <= a < 480` の窓内の行は、`idle` を長くする案と比べるための材料です。判断は設定の `idle` のままです。
 
 次の例は分子と分母を表示します。場所は第1引数、窓は環境変数 `START`・`END` で変えられます。
@@ -101,6 +103,211 @@ SQL
 ```
 
 順に、巡回ごとの判断の数、照合できた入力の数、累積の応答の状態です。キャッシュの命中を示す数ではありません。`pending` は次の照会で確定しうるので、確定数を過去の `decisions.result` から推定しません。
+
+## 巡回の記録 schedule.jsonl の項目
+
+1行が1つの事象です。時刻は Unix ミリ秒、`scheduled_ms` は予定の時刻（300000の倍数）です。
+
+| `event` | 項目 |
+|---|---|
+| `start` | `tick_ms`（実際の開始時刻。設定を読む前に書き、その巡回の判断の行の `tick_ms` と同じ） |
+| `finish` | 同じ `tick_ms`、`duration_ms`（開始から終了までの単調時計の差）、`exit_code`、`cli_calls`、`cli_ms`、`retries`、`budget_exhausted`。排他の競合（`75`）は CLI を呼ばない |
+| `skip` | `reason` が `overrun`（前の巡回が予定を越えた）か `delayed`（睡眠や時計の前進で予定を過ぎた）、`count` が正の整数。`scheduled_ms` から300000ずつ `count` 回の予定を飛ばした。開始時刻や所要時間はない |
+
+## 旧版との比較
+
+### 指標
+
+旧版と新版で共通に `stage1.jsonl` から求める指標と、新版だけが `schedule.jsonl` から求める指標を分けます。
+
+- 共通：判断の行の `tick_ms` ごとの開始差、`max(at_ms) − tick_ms`（一巡の所要時間の下限。終了時刻を含まない）、続く2つの巡回の両方で判断された会話の `at_ms` の間隔（判断間隔）と、そのうち360秒以上の数、窓の見逃し（1週間の集計と同じ定義）。
+- 新規：予定の数、実開始差、実開始の遅れ（`tick_ms − scheduled_ms`）、所要時間（`duration_ms`）、CLI の待ち時間（`cli_ms`）、終了値ごとの数、予算切れと再試行の数、飛ばし（`overrun`・`delayed`）の数。所要時間は全試行と、判断の行がある正常終了（`exit_code` が `0`）の回を分けます。
+
+欠測は値を補わずに数えます。
+
+- 解釈できない行、必要な時刻のない行は「壊れた行」として数え、集計から除きます。
+- `start` の後に同じ `tick_ms` の `finish` がない回は「対応しない開始」です。強制終了か記録の欠落で、成功に数えず、所要時間にも入れません。前の `start` のない `finish` は「対応しない終了」です。
+- 先頭の予定から最後の予定までの300000刻みのうち、`start` にも `skip` にもない予定は「予定の空白」です。常駐が止まっていた、記録が欠けたなどを示します。
+- 予定がそれまでの最大の予定以下に戻った行は「逆行」です。再起動をまたぐ時計の逆行などで、評価から分けて扱います。送信の重複は台帳で防ぎます。
+- 判断間隔は、続く2つの巡回の両方に現れた会話だけで求めます。片方にしか現れない会話は継続して観測できていないので数えません。
+
+### 比較の条件
+
+導入後に、会話の数、負荷、送信の設定、利用者の操作のない時間がそろった期間を旧版と新版で選び、それぞれ連続12予定以上（新版は予定の空白を含めて12以上）を比べます。両版の開始差と所要の下限、判断間隔の中央値と最大、360秒以上の判断間隔の数、失敗（終了値 `1`・`64` など）、欠落（対応しない開始、予定の空白、壊れた行）、飛ばし、窓の見逃しを報告します。
+
+- 窓の前後を両方見た休みが1つもなければ、窓の見逃しは評価不能です。
+- 窓の見逃しや欠落が1件でもあれば、改善の完了とは扱いません。原因を確かめてから期間を取り直します。
+- 評価の範囲の最後の巡回が実行中なら、終わりの時刻（`TO_MS`）をその前にします。
+- 実機での評価は配備した後に別に行います。試験は launchd、実際のデータ、実際の送信を使いません。
+
+### 集計のスクリプト
+
+第1引数に `stage1.jsonl`、第2引数に `schedule.jsonl` を渡します。旧版の記録は第1引数だけで、共通の指標だけを表示します。範囲は環境変数 `FROM_MS`・`TO_MS`（Unix ミリ秒、終わりを含まない。判断の行は `tick_ms`、巡回の記録は `scheduled_ms` で選ぶ）、窓は `START`・`END` で変えられます。
+
+```sh
+python3 -IB - "$HOME/.local/state/cache-keeper/stage1.jsonl" "$HOME/.local/state/cache-keeper/schedule.jsonl" <<'EVAL'
+import collections, json, os, statistics, sys
+INTERVAL = 300000
+lo = int(os.environ.get("FROM_MS", 0))
+hi = int(os.environ.get("TO_MS", 2**63))
+start_min = float(os.environ.get("START", 53))
+end_min = float(os.environ.get("END", 59))
+
+def rows(path, *keys):
+    good, broken = [], 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                r = None
+            if isinstance(r, dict) and all(type(r.get(k)) is int for k in keys):
+                good.append(r)
+            else:
+                broken += 1
+    return good, broken
+
+def show(label, values):
+    if values:
+        print(label, "中央値 %.1f秒 最大 %.1f秒"
+              % (statistics.median(values) / 1000, max(values) / 1000))
+    else:
+        print(label, "欠測")
+
+decisions, broken = rows(sys.argv[1], "tick_ms", "at_ms")
+ticks = collections.defaultdict(dict)
+spells = collections.defaultdict(set)
+for r in decisions:
+    if not lo <= r["tick_ms"] < hi:
+        continue
+    ticks[r["tick_ms"]][r.get("session_id")] = r["at_ms"]
+    if (r.get("state") == "done" and r.get("reason") != "bot_inactive"
+            and r.get("epoch") and r.get("b") is not None):
+        key = r.get("session_id"), r["epoch"], r.get("updated_ms")
+        spells[key].add("in" if r.get("in_window")
+                        else "pre" if r["b"] < start_min else "post")
+order = sorted(ticks)
+pairs = list(zip(order, order[1:]))
+intervals = [ticks[b][s] - ticks[a][s] for a, b in pairs
+             for s in sorted(ticks[a].keys() & ticks[b].keys(), key=str)]
+full = [s for s in spells.values() if {"pre", "post"} <= s]
+print("[共通] 判断のある巡回", len(order), "壊れた行", broken)
+show("[共通] 開始差", [b - a for a, b in pairs])
+show("[共通] 所要の下限", [max(ticks[t].values()) - t for t in order])
+show("[共通] 会話の判断間隔", intervals)
+print("[共通] 360秒以上の判断間隔", sum(v >= 360000 for v in intervals))
+if full:
+    print("[共通] 窓の見逃し / 通過", sum("in" not in s for s in full), "/", len(full))
+else:
+    print("[共通] 窓の見逃し 評価不能")
+if len(sys.argv) < 3:
+    print("[新規] schedule.jsonl がない（旧版）")
+    sys.exit()
+
+events, broken = rows(sys.argv[2], "scheduled_ms")
+starts, done, covered = [], [], set()
+skips = collections.Counter()
+unmatched = orphan = reverse = 0
+current = latest = None
+for e in events:
+    s = e["scheduled_ms"]
+    if not lo <= s < hi:
+        continue
+    kind = e.get("event")
+    if kind == "finish":
+        if current and current["tick_ms"] == e.get("tick_ms"):
+            done.append(e)
+            current = None
+        else:
+            orphan += 1
+        continue
+    if kind == "start" and type(e.get("tick_ms")) is int:
+        slots = [s]
+        unmatched += current is not None
+        current = e
+        starts.append(e)
+    elif kind == "skip" and type(e.get("count")) is int and e["count"] > 0:
+        slots = [s + i * INTERVAL for i in range(e["count"])]
+        skips[e.get("reason")] += e["count"]
+    else:
+        broken += 1
+        continue
+    reverse += latest is not None and s <= latest
+    latest = slots[-1] if latest is None else max(latest, slots[-1])
+    covered.update(slots)
+unmatched += current is not None
+span = (max(covered) - min(covered)) // INTERVAL + 1 if covered else 0
+good = [e for e in done if e.get("exit_code") == 0 and e["tick_ms"] in ticks]
+print("[新規] 予定", span, "開始", len(starts), "壊れた行", broken)
+if span < 12:
+    print("[新規] 連続12予定に満たないため比較に使えない")
+show("[新規] 実開始差", [b["tick_ms"] - a["tick_ms"] for a, b in zip(starts, starts[1:])])
+show("[新規] 実開始の遅れ", [e["tick_ms"] - e["scheduled_ms"] for e in starts])
+show("[新規] 所要時間（全試行）", [e.get("duration_ms", 0) for e in done])
+show("[新規] 所要時間（判断ありの正常終了）", [e.get("duration_ms", 0) for e in good])
+show("[新規] CLI 時間", [e.get("cli_ms", 0) for e in done])
+print("[新規] 終了値", dict(sorted(collections.Counter(e.get("exit_code") for e in done).items(), key=str)))
+print("[新規] 予算切れ", sum(e.get("budget_exhausted") is True for e in done),
+      "再試行", sum(e.get("retries", 0) for e in done))
+print("[新規] 飛ばし overrun", skips["overrun"], "delayed", skips["delayed"])
+print("[新規] 対応しない開始", unmatched, "対応しない終了", orphan,
+      "予定の空白", span - len(covered), "逆行", reverse)
+EVAL
+```
+
+### 合成例
+
+次の合成の記録で、スクリプトの出力と欠測の扱いを確かめられます。空のディレクトリで実行し、上のスクリプトの2つの引数を `stage1.sample.jsonl schedule.sample.jsonl` に替えます。
+
+```sh
+cat > schedule.sample.jsonl <<'JSONL'
+{"event": "start", "scheduled_ms": 300000, "tick_ms": 302000}
+{"event": "finish", "scheduled_ms": 300000, "tick_ms": 302000, "duration_ms": 40000, "exit_code": 0, "cli_calls": 12, "cli_ms": 6000, "retries": 0, "budget_exhausted": false}
+{"event": "start", "scheduled_ms": 600000, "tick_ms": 601000}
+{"event": "finish", "scheduled_ms": 600000, "tick_ms": 601000, "duration_ms": 420000, "exit_code": 0, "cli_calls": 40, "cli_ms": 30000, "retries": 1, "budget_exhausted": false}
+{"event": "skip", "scheduled_ms": 900000, "count": 1, "reason": "overrun"}
+{"event": "start", "scheduled_ms": 1200000, "tick_ms": 1203000}
+{"event": "finish", "scheduled_ms": 1200000, "tick_ms": 1203000, "duration_ms": 10000, "exit_code": 1, "cli_calls": 256, "cli_ms": 180000, "retries": 2, "budget_exhausted": true}
+{"event": "start", "scheduled_ms": 1500000, "tick_ms": 1501000}
+{"event": "start", "scheduled_ms": 2100000, "tick_ms": 2101000}
+{"event": "finish", "scheduled_ms": 2100000, "tick_ms": 2101000, "duration_ms": 20000, "exit_code": 0, "cli_calls": 11, "cli_ms": 5000, "retries": 0, "budget_exhausted": false}
+{"event": "fin
+JSONL
+cat > stage1.sample.jsonl <<'JSONL'
+{"tick_ms": 302000, "at_ms": 305000, "session_id": "s2", "epoch": "e", "updated_ms": 1, "state": "done", "b": 49.0, "in_window": false, "reason": "early"}
+{"tick_ms": 302000, "at_ms": 310000, "session_id": "s1", "epoch": "e", "updated_ms": 1, "state": "done", "b": 50.0, "in_window": false, "reason": "early"}
+{"tick_ms": 601000, "at_ms": 605000, "session_id": "s2", "epoch": "e", "updated_ms": 1, "state": "done", "b": 54.0, "in_window": true, "reason": "home"}
+{"tick_ms": 601000, "at_ms": 1000000, "session_id": "s1", "epoch": "e", "updated_ms": 1, "state": "done", "b": 61.5, "in_window": false, "reason": "outside_window"}
+{"tick_ms": 1203000, "at_ms": 1205000, "session_id": "s2", "epoch": "e", "updated_ms": 1, "state": "done", "b": 64.0, "in_window": false, "reason": "outside_window"}
+{"tick_ms": 2101000, "at_ms": 2102000, "session_id": "s3", "epoch": "e", "updated_ms": 2, "state": "done", "b": 10.0, "in_window": false, "reason": "early", "scheduled_ms": 2100000}
+{"tick_ms": 2101000, "at_ms": 21
+JSONL
+```
+
+出力：
+
+```text
+[共通] 判断のある巡回 4 壊れた行 1
+[共通] 開始差 中央値 602.0秒 最大 898.0秒
+[共通] 所要の下限 中央値 5.0秒 最大 399.0秒
+[共通] 会話の判断間隔 中央値 600.0秒 最大 690.0秒
+[共通] 360秒以上の判断間隔 2
+[共通] 窓の見逃し / 通過 1 / 2
+[新規] 予定 7 開始 5 壊れた行 1
+[新規] 連続12予定に満たないため比較に使えない
+[新規] 実開始差 中央値 449.5秒 最大 602.0秒
+[新規] 実開始の遅れ 中央値 1.0秒 最大 3.0秒
+[新規] 所要時間（全試行） 中央値 30.0秒 最大 420.0秒
+[新規] 所要時間（判断ありの正常終了） 中央値 40.0秒 最大 420.0秒
+[新規] CLI 時間 中央値 18.0秒 最大 180.0秒
+[新規] 終了値 {0: 3, 1: 1}
+[新規] 予算切れ 1 再試行 3
+[新規] 飛ばし overrun 1 delayed 0
+[新規] 対応しない開始 1 対応しない終了 0 予定の空白 1 逆行 0
+```
+
+- 共通：判断のある巡回は4回で、最後の判断の行は途中で切れて壊れた行です。s1 は窓の前（50分）の次に窓の後（61.5分）を見て、窓内を見ていないので見逃し1、s2 は窓の前・中・後を見たので通過です。判断間隔は s1 の690秒、s2 の300秒と600秒で、360秒以上は2つです。
+- 新規：600000の予定は420秒かかり、900000を `overrun` で飛ばしました。1200000は CLI の上限に達して終了値 `1` です。1500000は `finish` のない対応しない開始、1800000は記録のない予定の空白、最後の行は壊れた行です。予定は300000から2100000までの7回で、12に満たないので比較には使えません。判断の行がある正常終了は、302000、601000、2101000に始まった3回です。
 
 ## 送信を始めた後の照合
 

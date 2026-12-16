@@ -11,10 +11,11 @@
         <string>__KEEPER__</string>
         <string>--config</string>
         <string>__CONFIG__</string>
+        <string>--daemon</string>
     </array>
-    <key>StartInterval</key>
-    <integer>300</integer>
+    <key>KeepAlive</key>
+    <true/>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Standard</string>
 </dict>
 </plist>

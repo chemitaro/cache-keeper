@@ -1,4 +1,4 @@
-"""One local cache-keeper tick. All timestamps are Unix milliseconds."""
+"""Local cache-keeper ticks. All timestamps are Unix milliseconds."""
 
 import argparse
 import fcntl
@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -14,7 +15,6 @@ import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 
@@ -402,8 +402,27 @@ def check_prefix(latest, worktree, now, claude_dir, claude_json):
     return prefix_changes(prefix_start(latest, worktree, directory, now), directory, user)
 
 
-def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
-    tick_ms = clock()
+INSERT_DECISION = "insert into decisions values(?,?,?,?,?,?,?,?,?,?,?)"
+
+
+class Decisions:
+    def __init__(self, log, records):
+        self.log = log
+        self.records = records
+        self.pending = {}
+
+    def flush(self):
+        if not self.pending:
+            return
+        # Detach before writing so cleanup never replays a failed batch.
+        batch, self.pending = self.pending, {}
+        with self.log:
+            self.log.executemany(INSERT_DECISION, (row for row, _ in batch.values()))
+        for _, line in batch.values():
+            print(line, file=self.records, flush=True)
+
+
+def private_state(state):
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if (
         state.is_symlink()
@@ -411,6 +430,13 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
         or state.stat().st_mode & 0o077
     ):
         raise ValueError("private directory required")
+
+
+def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
+         scheduled_ms=None, tick_ms=None):
+    if tick_ms is None:
+        tick_ms = clock()
+    private_state(state)
     with ExitStack() as stack:
         lock = stack.enter_context((state / "tick.lock").open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -420,6 +446,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
         records = stack.enter_context(
             (state / "stage1.jsonl").open("a", encoding="utf-8")
         )
+        decisions = Decisions(log, records)
+        stack.callback(decisions.flush)
         active = workers(cli)
         bots = bot_chats(cli)
         agents = cli("agent", "list")
@@ -446,6 +474,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
             ):
                 continue
             sid = a["orcaSessionId"]
+            if sid in decisions.pending:
+                decisions.flush()
             updated = a.get("updatedAt")
             now = clock()
             valid = type(updated) is int and 0 < updated <= now
@@ -531,6 +561,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
             if warning == "unavailable":
                 safety = "worker_unknown"
             check = {}
+            sending = False
             if effective == "wake" and safety == "ok" and a["agent"] == "claude":
                 hold = check_prefix(
                     chat.latest, a.get("worktreeId"), now, claude_dir, claude_json
@@ -549,6 +580,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
                 if budget == 0:
                     result = "limit"
                 else:
+                    decisions.flush()
+                    sending = True
                     try:
                         result = send(
                             log,
@@ -573,22 +606,11 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
                         result = "observe"
                     elif result not in ("changed", "duplicate", "expired", "unsafe_c"):
                         budget -= 1
-            with log:
-                log.execute(
-                    "insert into decisions values(?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        now,
-                        sid,
-                        epoch,
-                        updated,
-                        chat.state,
-                        chat.age,
-                        chat.work,
-                        *choice,
-                        False,
-                        result,
-                    ),
-                )
+            row = (now, sid, epoch, updated, chat.state, chat.age, chat.work,
+                   *choice, False, result)
+            if scheduled_ms is None:
+                with log:
+                    log.execute(INSERT_DECISION, row)
             hint = (
                 compact_hint(cli, sid)
                 if not config.get("send") and chat.state == "done" and not chat.paused
@@ -622,7 +644,15 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
                 safety=safety,
                 **check,
             )
-            print(json.dumps(record, allow_nan=False), file=records, flush=True)
+            if scheduled_ms is not None:
+                record["scheduled_ms"] = scheduled_ms
+            line = json.dumps(record, allow_nan=False)
+            if scheduled_ms is None:
+                print(line, file=records, flush=True)
+            else:
+                decisions.pending[sid] = (row, line)
+                if sending or len(decisions.pending) == 32:
+                    decisions.flush()
         return exit_code
 
 
@@ -847,6 +877,8 @@ def send(
         return "unsafe_c"
     if not start <= (now - a["updatedAt"]) / MINUTE < config.get("end", 59):
         return "expired"
+    if isinstance(cli, Cli):
+        cli.available()
     with log:
         if not log.execute(
             "insert or ignore into attempts(session_id,epoch,updated_ms,result) values(?,?,?,'unknown')",
@@ -937,16 +969,51 @@ def load_config(path):
 DEFAULT_CLI = "/Applications/Orca.app/Contents/Resources/bin/orca"
 
 
-def orca(*args, command=DEFAULT_CLI):
-    try:
-        p = subprocess.run(
-            [command, *args, "--json", "--environment", "local"],
-            capture_output=True,
-            timeout=15,
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired:
-        raise TimeoutError from None
+class BudgetExhausted(Exception):
+    pass
+
+
+class Cli:
+    READS = {
+        ("orchestration", "worker-list"), ("bot", "list"), ("bot", "chats"),
+        ("agent", "list"), ("agent", "read"), ("agent", "wait"),
+    }
+
+    def __init__(self, command=DEFAULT_CLI):
+        self.command = command
+        self.calls = self.retries = self.elapsed_ns = 0
+        self.exhausted = False
+
+    def available(self):
+        remaining = 180_000_000_000 - self.elapsed_ns
+        if self.calls >= 256 or remaining <= 0:
+            self.exhausted = True
+            raise BudgetExhausted
+        return min(15, remaining / 1_000_000_000)
+
+    def __call__(self, *args):
+        for retry in (False, True):
+            timeout = self.available()
+            self.calls += 1
+            self.retries += retry
+            start = time.monotonic_ns()
+            try:
+                p = subprocess.run(
+                    [self.command, *args, "--json", "--environment", "local"],
+                    capture_output=True,
+                    timeout=timeout,
+                    stdin=subprocess.DEVNULL,
+                )
+            except subprocess.TimeoutExpired:
+                if retry or args[:2] not in self.READS:
+                    raise TimeoutError from None
+                continue
+            finally:
+                self.elapsed_ns += time.monotonic_ns() - start
+            return response(p, args)
+
+
+def response(p, args):
     data = json.loads(p.stdout)
     if p.returncode or data.get("ok") is not True:
         if args[:2] == ("agent", "send"):
@@ -963,6 +1030,31 @@ def orca(*args, command=DEFAULT_CLI):
     return data["result"]
 
 
+INTERVAL_MS = 300_000
+
+
+def schedule(clock, sleep, run, skip, stopping):
+    due = (clock() // INTERVAL_MS + 1) * INTERVAL_MS
+    while not stopping():
+        now = clock()
+        if now < due:
+            sleep(min(1, (due - now) / 1000))
+            continue
+        delayed = (now - due) // INTERVAL_MS
+        if delayed:
+            skip(due, delayed, "delayed")
+            due += delayed * INTERVAL_MS
+            continue
+        if stopping():
+            break
+        end = run(due, now)
+        due += INTERVAL_MS
+        if end > due:
+            count = (end - due - 1) // INTERVAL_MS + 1
+            skip(due, count, "overrun")
+            due += count * INTERVAL_MS
+
+
 def absolute_path(value):
     path = Path(value)
     if not path.is_absolute():
@@ -970,16 +1062,36 @@ def absolute_path(value):
     return path
 
 
-def main():
-    os.umask(0o077)
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=Path)
-    parser.add_argument("--orca-cli", default=DEFAULT_CLI)
-    parser.add_argument("--orca-dir", type=Path)
-    parser.add_argument("--state-dir", type=Path)
-    parser.add_argument("--claude-dir", type=absolute_path)
-    parser.add_argument("--claude-json", type=absolute_path)
-    args = parser.parse_args()
+class ScheduleLog:
+    def __init__(self, args, state, clock):
+        self.args = args
+        self.state = state
+        self.clock = clock
+
+    def write(self, event, **fields):
+        with (self.state / "schedule.jsonl").open("a", encoding="utf-8") as stream:
+            print(json.dumps(dict(event=event, **fields)), file=stream, flush=True)
+
+    def skip(self, scheduled_ms, count, reason):
+        self.write("skip", scheduled_ms=scheduled_ms, count=count, reason=reason)
+
+    def run(self, scheduled_ms, tick_ms):
+        start = time.monotonic_ns()
+        times = dict(scheduled_ms=scheduled_ms, tick_ms=tick_ms)
+        self.write("start", **times)
+        cli = Cli(self.args.orca_cli)
+        code = run_once(self.args, self.state, cli, self.clock, **times)
+        end = self.clock()
+        duration = time.monotonic_ns() - start
+        self.write(
+            "finish", **times, duration_ms=duration // 1_000_000, exit_code=code,
+            cli_calls=cli.calls, cli_ms=cli.elapsed_ns // 1_000_000,
+            retries=cli.retries, budget_exhausted=cli.exhausted,
+        )
+        return end
+
+
+def run_once(args, state, cli, clock, **times):
     try:
         config = load_config(args.config)
     except (ValueError, OSError):
@@ -989,16 +1101,18 @@ def main():
     try:
         return tick(
             args.orca_dir or home / "Library/Application Support/Orca",
-            args.state_dir or home / ".local/state/cache-keeper",
+            state,
             config,
-            partial(orca, command=args.orca_cli),
-            lambda: time.time_ns() // 1000000,
+            cli,
+            clock,
             args.claude_dir,
             args.claude_json,
+            **times,
         )
     except BlockingIOError:
         return 75
     except (
+        BudgetExhausted,
         ValueError,
         OSError,
         sqlite3.Error,
@@ -1009,6 +1123,53 @@ def main():
     ):
         print("cache-keeper: source or storage unavailable", file=sys.stderr)
         return 1
+
+
+def wall_ms():
+    return time.time_ns() // 1_000_000
+
+
+def daemon(args, state):
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    private_state(state)
+    with (state / "daemon.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 75
+        previous = signal.signal(signal.SIGTERM, stop)
+        try:
+            events = ScheduleLog(args, state, wall_ms)
+            schedule(wall_ms, time.sleep, events.run, events.skip, lambda: stopping)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+    return 0
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--daemon", action="store_true")
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--orca-cli", default=DEFAULT_CLI)
+    parser.add_argument("--orca-dir", type=Path)
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--claude-dir", type=absolute_path)
+    parser.add_argument("--claude-json", type=absolute_path)
+    args = parser.parse_args()
+    state = args.state_dir or Path.home() / ".local/state/cache-keeper"
+    if args.daemon:
+        try:
+            return daemon(args, state)
+        except Exception:
+            print("cache-keeper: daemon unavailable", file=sys.stderr)
+            return 1
+    return run_once(args, state, Cli(args.orca_cli), wall_ms)
 
 
 if __name__ == "__main__":
