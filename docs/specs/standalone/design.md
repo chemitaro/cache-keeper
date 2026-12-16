@@ -8,7 +8,7 @@
 
 - `keeper.py` の main が引数を解釈し、load_config と tick に渡す。tick は従来の DB、状態、設定、CLI、時計の注入点を維持する。orca の実行ファイルだけをキーワード引数とし、全コマンドで同じ値を束縛する。シェルを介さず argv で実行し、`--json --environment local` と15秒のタイムアウトを維持する。
 - `test_keeper.py` は合成 DB、固定時計、偽 CLI と subprocess の差し替えを使う。入力やログに本物の会話を使わない。
-- `config.example.json`、`com.chemitaro.cache-keeper.plist.template`、`README.md` が導入手順を構成する。配布時の README は新規に書く。テスト用の設定を利用者の設定にしない。
+- `config.example.json`、`com.chemitaro.cache-keeper.plist.template`、`README.md` が導入手順を構成する。配布時の README は新規に書き、ルートの LICENSE に MIT の全文と著作権表示を置く。テスト用の設定を利用者の設定にしない。
 
 ## インターフェース
 
@@ -28,7 +28,7 @@
 1. umask 077、状態ディレクトリ新設時0700。所有者違い、他者権限あり、ディレクトリ自体がシンボリックリンクなら拒否。tick.lock の非ブロッキング排他下で既存台帳を開く。版0は従来の初期化、1は継続、それ以外は拒否。worker 一覧の全ページと bot 情報、agent 一覧を取得し、不完全な一覧で送信しない。未確定分は観測中も照会を続ける。
 2. Claude、Codex、Antigravity の chat が対象。更新時刻不正や epoch 不明は保留。停止・閉鎖 bot と done 以外を除く。更新から b 分が start 未満なら early、end 以上なら繰り越さない。同じ session・epoch・更新の前回が early のときだけ miss、それ以外は cold。
 3. 窓内では同一世代の最後の可視 root status の compaction 印が実作業より新しいか、印だけあり実作業がなければ sleep。印不明なら次へ。Home → 稼働中の直属待ち（dispatched・live・in_progress）までは順に wake、終了 worker は sleep、残りは実作業から a 分が idle 未満で wake、以上で sleep。必要な依頼情報や a が不明なら該当判断を保留。まとめと照合済み起こし応答で a を戻さない。サイズや観測用 hint は使わない。
-4. 同一世代に pending または unknown が残れば receipt_unknown とし送らない。判断後に exclude、稼働中の coord-pulse、always の順で最初の制御を適用。前二者は抑止。always は非停止の窓内 done で世代・受理が既知なら sleep 等も wake にできる。連続26応答以降は窓内 done で毎回 worker を再確認して警告を残す。取得不能なら送らず、回数だけでは止めない。
+4. 同一世代に pending または unknown が残れば receipt_unknown とし送らない。判断後に exclude、稼働中の coord-pulse、always の順で最初の制御を適用。前二者は抑止。always は非停止の窓内 done で世代・受理が既知なら 圧縮済みの sleep も wake にできる。送信内容は message の定型文であり、圧縮コマンドを発行する処理はない。連続26応答以降は窓内 done で毎回 worker を再確認して警告を残す。取得不能なら送らず、回数だけでは止めない。
 5. effective が wake、send と owner_log_ready が真、verified に claude があり対象が Claude の場合のみ送信候補。最新完了 turn（起こし応答等も含む）からの分 c が初回と直前の両方で 0 ≤ c < 60 を満たすこと。直前に一覧の完全性、一意性、種別、提供元、世代、更新、done、start ≤ b < end も再確認する。1巡最大10件。changed、duplicate、expired、unsafe_c は枠を消費しない。
 6. 送信前に attempts の (session_id, epoch, updated_ms) を unknown で一意に確保。既存なら送らない。受領票の会話・世代を照合し pending として保存する。受理不明は再送せず、request のみなら wait、操作 ID もあれば再照合する。操作 ID と同一会話・世代で送信試行と root の user 入力（typedBy、from なし）を一意に対応できた時点で sends に一度だけ記す。応答の成功とは独立。wait と該当 turn の照合で pending、unmatched、race、failed、sent を区別し、既存の更新条件を保つ。
 
