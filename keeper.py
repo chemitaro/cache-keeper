@@ -196,8 +196,6 @@ def compact_hint(cli, sid):
 class PrefixStart(NamedTuple):
     ns: int
     cwd: str
-    memory: Path | None
-    project: Path
 
 
 def timestamp_ns(value):
@@ -264,7 +262,8 @@ def reject_nonfinite(value):
 
 
 def read_launch(path, uid):
-    launch = memory = None
+    stamps = {}
+    cwd = None
     before = fingerprint(path.lstat())
     with regular_reader(path) as stream:
         if fingerprint(os.fstat(stream.fileno())) != before:
@@ -278,34 +277,30 @@ def read_launch(path, uid):
                 not isinstance(session, str)
                 or session.lower() != uid
                 or row.get("isSidechain") is True
-                or row.get("type") != "attachment"
             ):
                 continue
-            attachment = row.get("attachment")
-            if (
-                not isinstance(attachment, dict)
-                or attachment.get("type") != "instructions"
-            ):
+            kind = row.get("type")
+            if kind == "attachment":
+                attachment = row.get("attachment")
+                if (
+                    not isinstance(attachment, dict)
+                    or attachment.get("type") != "instructions"
+                ):
+                    continue
+                cwd = row.get("cwd")
+            elif kind != "api-request-shape":
                 continue
-            files = attachment.get("files", [])
-            if not isinstance(files, list):
-                raise ValueError
-            for entry in files:
-                if isinstance(entry, dict) and entry.get("type") == "AutoMem":
-                    candidate = Path(entry["path"])
-                    if candidate.is_absolute() and candidate.name == "MEMORY.md":
-                        memory = candidate
-            if attachment.get("reason") == "session_start" or (
-                launch is None and "reason" not in attachment
-            ):
-                launch = row.get("timestamp"), row.get("cwd"), memory
-        if fingerprint(path.lstat()) != before or launch is None:
+            stamps[kind] = row.get("timestamp")
+        if fingerprint(path.lstat()) != before or "attachment" not in stamps:
             raise ValueError
-    return launch
+    times = [timestamp_ns(stamp) for stamp in stamps.values()]
+    if min(times) <= 0:
+        raise ValueError
+    return PrefixStart(max(times), cwd)
 
 
 def prefix_start(latest, worktree, directory, now):
-    """Return None for legacy turns, a hold reason on error, or the launch data."""
+    """Return None for legacy turns, a hold reason on error, or the redraw time and cwd."""
     item = latest[0] if latest else None
     if not isinstance(item, str) or not item:
         return "prefix_unknown"
@@ -319,18 +314,17 @@ def prefix_start(latest, worktree, directory, now):
         if type(completed) not in (int, float) or not math.isfinite(completed):
             raise ValueError
         path = transcript(directory, uid.lower())
-        stamp, cwd, memory = read_launch(path, uid.lower())
-        ns = timestamp_ns(stamp)
-        if not 0 < ns <= min(completed, now) * 1_000_000:
+        start = read_launch(path, uid.lower())
+        if start.ns > min(completed, now) * 1_000_000:
             raise ValueError
-        location = Path(cwd)
+        location = Path(start.cwd)
         if not location.is_absolute() or not stat.S_ISDIR(location.stat().st_mode):
             raise ValueError
         if isinstance(worktree, str) and "::" in worktree:
             expected = Path(worktree.partition("::")[2])
             if expected.is_absolute() and not location.samefile(expected):
                 raise ValueError
-        return PrefixStart(ns, cwd, memory, path.parent)
+        return start
     except PREFIX_ERRORS:
         return "prefix_unknown"
 
@@ -381,44 +375,20 @@ class PrefixScan:
             self.unknown = True
             return False
 
-    def skills(self, root):
-        if not self.inspect(root, directory=True):
-            return
-        try:
-            for child in root.iterdir():
-                if child.name.startswith("."):
-                    continue
-                try:
-                    mode = child.lstat().st_mode
-                    if stat.S_ISREG(mode):
-                        continue
-                    if self.inspect(child, directory=True, required=True):
-                        self.inspect(child / "SKILL.md")
-                except PREFIX_ERRORS:
-                    self.unknown = True
-        except PREFIX_ERRORS:
-            self.unknown = True
-
 
 def prefix_changes(start, directory, user):
     if not isinstance(start, PrefixStart):
         return start
     scan = PrefixScan(start)
     cwd = Path(start.cwd)
-    scan.inspect(cwd, directory=True, required=True)
     scan.inspect(user, mcp=True)
     for base in (directory, cwd / ".claude"):
         if scan.inspect(base, directory=True):
-            for name in ("settings.json", "settings.local.json", "CLAUDE.md"):
+            for name in ("settings.json", "settings.local.json"):
                 scan.inspect(base / name)
-            scan.skills(base / "skills")
-    for name in ("CLAUDE.md", "AGENTS.md", ".mcp.json"):
-        scan.inspect(cwd / name)
-    if start.memory:
-        scan.inspect(start.memory.parent, directory=True, required=True)
-        scan.inspect(start.memory, required=True)
-    elif scan.inspect(start.project / "memory", directory=True):
-        scan.inspect(start.project / "memory/MEMORY.md")
+            scan.inspect(base, directory=True, required=True)
+    scan.inspect(cwd / ".mcp.json")
+    scan.inspect(cwd, directory=True, required=True)
     if scan.changed:
         return "prefix_changed"
     if scan.unknown:

@@ -34,6 +34,11 @@ class PrefixFixture(TickFixture):
             timestamp="2023-11-15T07:13:20.123456789+09:00",
             attachment=dict(type="instructions"),
         )
+        self.shape = dict(
+            type="api-request-shape",
+            sessionId=UUID.upper(),
+            timestamp="2023-11-14T22:13:22Z",
+        )
         self.write(self.mark)
         self.identify(ITEM)
 
@@ -72,7 +77,7 @@ class Launch(PrefixFixture):
                     f"update journal_items set {field}=? where rowid=last_insert_rowid()",
                     (value,),
                 )
-        self.assertEqual(self.start(), (START, str(self.root), None, self.project))
+        self.assertEqual(self.start(), (START, str(self.root)))
 
     def test_legacy_and_bad_ids(self):
         self.path.unlink()
@@ -107,55 +112,60 @@ class Launch(PrefixFixture):
         self.project.symlink_to(other / "nested")
         self.assertEqual(self.start(), "prefix_unknown")
 
-    def test_restart_carries_memory_and_ignores_later_noise(self):
-        memory = self.root / "elsewhere" / "MEMORY.md"
-        initial = dict(
-            self.mark,
-            attachment=dict(
-                type="instructions", files=[dict(type="AutoMem", path=str(memory))]
+    def test_last_of_each_kind_in_file_order(self):
+        later = dict(self.mark, timestamp="2023-11-14T22:13:23Z")
+        other_reason = dict(
+            later, attachment=dict(type="instructions", reason="refresh")
+        )
+        older_shape = dict(self.shape, timestamp=self.mark["timestamp"], cwd="bad")
+        for rows, ns in (
+            (
+                [
+                    dict(self.mark, timestamp=None),
+                    dict(self.shape, timestamp="bad"),
+                    self.mark,
+                    older_shape,
+                ],
+                START,
             ),
-        )
-        restart = dict(
-            self.mark, attachment=dict(type="instructions", reason="session_start")
-        )
-        later = dict(restart, timestamp="2023-11-14T22:13:21Z")
-        self.write(
-            initial,
-            restart,
-            later,
-            dict(restart, isSidechain=True),
-            dict(restart, sessionId="other"),
-            dict(self.mark, type="api-request-shape"),
-            dict(initial, timestamp="2023-11-14T22:13:22Z"),
-        )
-        self.assertEqual(
-            self.start(), (1700000001000000000, str(self.root), memory, self.project)
-        )
-        self.write(self.mark, initial)
-        self.assertEqual(self.start(), (START, str(self.root), None, self.project))
+            ([self.mark, later], 1_700_000_003_000_000_000),
+            ([self.mark, other_reason, self.shape], 1_700_000_003_000_000_000),
+            ([self.shape, self.mark], 1_700_000_002_000_000_000),
+            ([later, self.shape, self.mark, older_shape], START),
+            ([older_shape, self.mark, self.shape], 1_700_000_002_000_000_000),
+        ):
+            with self.subTest(rows=rows):
+                self.write(
+                    *rows,
+                    dict(later, isSidechain=True, cwd="bad"),
+                    dict(later, sessionId="other", cwd="bad"),
+                    dict(self.shape, isSidechain=True, timestamp="bad"),
+                    dict(self.shape, sessionId="other", timestamp="bad"),
+                )
+                self.assertEqual(self.start(), (ns, str(self.root)))
 
     def test_invalid_latest_launch_or_transcript(self):
-        for stamp in (
-            "1970-01-01T00:00:00Z",
-            "bad",
-            None,
-            "2023-11-15T07:13:20",
-            "2033-05-18T03:33:20Z",
-            "2100-01-01T00:00:00Z",
-        ):
-            self.write(
-                self.mark,
-                dict(
-                    self.mark,
-                    timestamp=stamp,
-                    attachment=dict(type="instructions", reason="session_start"),
-                ),
-            )
+        for row in (self.mark, self.shape):
+            for stamp in (
+                "1970-01-01T00:00:00Z",
+                "bad",
+                None,
+                "2023-11-15T07:13:20",
+                "2033-05-18T03:33:20Z",
+                "2100-01-01T00:00:00Z",
+            ):
+                with self.subTest(kind=row["type"], stamp=stamp):
+                    last = dict(row)
+                    if stamp is None:
+                        del last["timestamp"]
+                    else:
+                        last["timestamp"] = stamp
+                    self.write(self.mark, self.shape, last)
+                    self.assertEqual(self.start(), "prefix_unknown")
+        for cwd in (None, "relative", str(self.project), str(self.root / "missing")):
+            self.write(self.mark, dict(self.mark, cwd=cwd), self.shape)
             self.assertEqual(self.start(), "prefix_unknown")
-        for cwd in ("relative", str(self.project), str(self.root / "missing")):
-            self.write(dict(self.mark, cwd=cwd))
-            self.assertEqual(self.start(), "prefix_unknown")
-        self.write(dict(self.mark, type="api-request-shape"))
+        self.write(self.shape)
         self.assertEqual(self.start(), "prefix_unknown")
         for tail in (b"{", b"[]", b"\xff", b'{"invalid":NaN}'):
             self.write(self.mark)
@@ -196,77 +206,89 @@ class Changes(PrefixFixture):
 
     def test_files(self):
         self.assertIsNone(self.check())
-        for base, names in (
-            (self.claude, ["settings.json", "settings.local.json", "CLAUDE.md"]),
-            (
-                self.work,
-                [
-                    "CLAUDE.md",
-                    "AGENTS.md",
-                    ".claude/CLAUDE.md",
-                    ".claude/settings.json",
-                    ".claude/settings.local.json",
-                    ".mcp.json",
-                ],
-            ),
-            (self.project, ["memory/MEMORY.md"]),
+        for path in (
+            self.claude / "settings.json",
+            self.claude / "settings.local.json",
+            self.work / ".claude/settings.json",
+            self.work / ".claude/settings.local.json",
+            self.work / ".mcp.json",
         ):
-            for name in names:
-                path = base / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch()
-                self.boundary(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            self.boundary(path)
 
-    def test_skills_and_links(self):
-        for base in (self.claude, self.work / ".claude"):
-            skills = base / "skills"
-            for name in ("demo/README.md", ".hidden/SKILL.md", "demo/nested/SKILL.md"):
-                path = skills / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch()
-            self.assertIsNone(self.check())
-            definition = skills / "demo/SKILL.md"
-            definition.touch()
-            self.boundary(definition)
-            target = base / "elsewhere"
-            target.mkdir()
-            link = skills / "shared"
-            link.symlink_to(target)
-            self.boundary(link)
-            link.symlink_to(target)
-            os.utime(link, ns=(START, START), follow_symlinks=False)
-            source = target / "SKILL.md"
-            source.touch()
-            self.boundary(source)
-            definition.symlink_to(target / "file")
-            (target / "file").touch()
-            os.utime(definition, ns=(START, START), follow_symlinks=False)
-            self.boundary(target / "file")
-            self.assertEqual(self.check(), "prefix_unknown")
-            definition.unlink()
-
-    def test_explicit_memory_and_failures(self):
+    def test_excluded_files(self):
         memory = self.root / "separate/MEMORY.md"
-        memory.parent.mkdir()
         self.mark["attachment"]["files"] = [dict(type="AutoMem", path=str(memory))]
         self.write(self.mark)
-        self.assertEqual(self.check(), "prefix_unknown")
-        memory.touch()
-        self.boundary(memory)
+        for path in (
+            self.claude / "skills/demo/SKILL.md",
+            self.work / ".claude/skills/demo/SKILL.md",
+            self.claude / "CLAUDE.md",
+            self.work / "CLAUDE.md",
+            self.work / ".claude/CLAUDE.md",
+            self.work / "AGENTS.md",
+            self.project / "memory/MEMORY.md",
+            memory,
+        ):
+            with self.subTest(path=path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+                os.utime(path, ns=(START, START + 1))
+                self.assertIsNone(self.check())
+                path.unlink()
+                self.assertIsNone(self.check())
+                path.symlink_to(self.root / "absent")
+                self.assertIsNone(self.check())
+                path.unlink()
         self.write(dict(self.mark, attachment=dict(type="instructions")))
-        loop = self.work / "AGENTS.md"
-        loop.symlink_to(loop)
+        default = self.project / "memory/MEMORY.md"
+        default.touch()
+        self.assertIsNone(self.check())
+        default.unlink()
+        default.symlink_to(self.root / "absent")
+        self.assertIsNone(self.check())
+        for files in (None, [dict(type="AutoMem")], [dict(type="AutoMem", path=1)]):
+            self.mark["attachment"]["files"] = files
+            self.write(self.mark)
+            self.assertIsNone(self.check())
+
+    def test_settings_links_and_failures(self):
+        target = self.root / "source"
+        target.mkdir()
+        parent = self.work / ".claude"
+        parent.symlink_to(target)
+        self.boundary(parent)
+        parent.symlink_to(target)
+        os.utime(parent, ns=(START, START), follow_symlinks=False)
+        link = target / "settings.json"
+        source = self.root / "file"
+        source.touch()
+        os.utime(source, ns=(START, START))
+        link.symlink_to(source)
+        self.boundary(link)
+        link.symlink_to(source)
+        os.utime(link, ns=(START, START), follow_symlinks=False)
+        self.boundary(source)
+        self.assertEqual(self.check(), "prefix_unknown")
+        link.unlink()
+        link.symlink_to(link)
         self.assertEqual(self.check(), "prefix_unknown")
         (self.claude / "settings.json").touch()
         self.assertEqual(self.check(), "prefix_changed")
-        loop.unlink()
-        (self.claude / "settings.json").unlink()
-        (self.claude / "skills").mkdir()
-        with patch.object(Path, "iterdir", side_effect=PermissionError):
-            start = k.PrefixStart(START, str(self.work), None, self.project)
-            self.assertEqual(
-                k.prefix_changes(start, self.claude, self.user), "prefix_unknown"
-            )
+
+    def test_shape_advances_time_but_last_instructions_select_directory(self):
+        self.write(
+            dict(self.mark, cwd=str(self.root)),
+            self.mark,
+            dict(self.shape, cwd=str(self.root)),
+        )
+        path = self.work / ".mcp.json"
+        path.touch()
+        os.utime(path, ns=(START, START + 1))
+        self.assertIsNone(self.check())
+        os.utime(path, ns=(START, 1_700_000_002_000_000_001))
+        self.assertEqual(self.check(), "prefix_changed")
 
     def test_mcp_maps(self):
         servers = {"sample": {"command": "secret-value"}}
@@ -309,19 +331,27 @@ class Changes(PrefixFixture):
         self.user.mkdir()
         self.assertEqual(self.check(), "prefix_unknown")
 
-    def test_skill_disappears_while_scanning(self):
-        skill = self.claude / "skills" / "demo"
-        skill.mkdir(parents=True)
-        original = Path.iterdir
+    def test_settings_parent_disappears_during_scan(self):
+        parent = self.work / ".claude"
+        parent.mkdir()
+        original = Path.lstat
 
-        def entries(path):
-            for child in original(path):
-                if child == skill:
-                    child.rmdir()
-                yield child
+        def vanish(path):
+            if path == parent / "settings.json":
+                parent.rmdir()
+            return original(path)
 
-        with patch.object(Path, "iterdir", entries):
+        with patch.object(Path, "lstat", vanish):
             self.assertEqual(self.check(), "prefix_unknown")
+
+    def test_settings_unreadable_or_vanish_while_scanning(self):
+        self.user.write_text("{}")
+        for error in (PermissionError, FileNotFoundError):
+            with patch("os.open", side_effect=error):
+                start = k.PrefixStart(START, str(self.work))
+                self.assertEqual(
+                    k.prefix_changes(start, self.claude, self.user), "prefix_unknown"
+                )
 
 
 ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
@@ -344,10 +374,37 @@ class Patrol(PrefixFixture):
         self.assertFalse(self.rows("sends"))
         self.assertFalse(any(call[:2] == ("agent", "send") for call in self.calls))
 
-    def test_size_and_modes(self):
+    def test_redraw_after_settings_before_skill_update(self):
+        initial = dict(
+            self.mark, attachment=dict(type="instructions", reason="session_start")
+        )
         settings = self.claude / "settings.json"
         settings.touch()
         os.utime(settings, ns=(START, START + 1))
+        self.write(
+            initial, dict(self.mark, timestamp="2023-11-14T22:13:21Z"), self.shape
+        )
+        skill = self.claude / "skills/demo/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.touch()
+        os.utime(skill, ns=(START, START + 3_000_000_000))
+        self.cli = self.submit
+        for options, result, count in (({}, "observe", 0), (ENABLED, "sent", 1)):
+            self.assertEqual(self.tick(**options), 0)
+            for record in (self.observations()[-1], self.rows()[-1]):
+                self.assertEqual(
+                    (record["action"], record["reason"], record["result"]),
+                    ("wake", "recent", result),
+                )
+            self.assertEqual(len(self.rows("attempts")), count)
+            self.assertEqual(len(self.rows("sends")), count)
+            self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), count)
+
+    def test_size_and_modes(self):
+        self.write(self.mark, self.shape)
+        settings = self.claude / "settings.json"
+        settings.touch()
+        os.utime(settings, ns=(START, 1_700_000_002_000_000_001))
         for size in (100, 500000):
             with self.db:
                 self.db.execute(
@@ -376,7 +433,15 @@ class Patrol(PrefixFixture):
 
     def test_late_change_and_missing(self):
         settings = self.claude / "settings.json"
-        self.recheck(settings.touch)
+        self.write(self.mark, self.shape)
+        settings.touch()
+        os.utime(settings, ns=(START, START + 1))
+
+        def update():
+            os.utime(settings, ns=(START, 1_700_000_002_000_000_001))
+
+        self.recheck(update)
+        self.assertEqual(self.calls.count(("agent", "list")), 2)
         self.held()
         settings.unlink()
         self.recheck(self.path.unlink)
@@ -668,7 +733,9 @@ class Command(PrefixFixture):
     def test_private_inputs_and_v1(self):
         self.config.write_text(json.dumps(ENABLED))
         self.write(
-            self.mark, dict(type="message", sessionId=UUID, text="private-input")
+            self.mark,
+            dict(self.shape, shape={"tools": "private-input"}),
+            dict(type="message", sessionId=UUID, text="private-input"),
         )
         user = self.root / "private-input"
         user.write_text('{"mcpServers":{"test":"SECRET"}}')
