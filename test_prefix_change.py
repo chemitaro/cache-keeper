@@ -69,7 +69,7 @@ class Launch(PrefixFixture):
                     f"update journal_items set {field}=? where rowid=last_insert_rowid()",
                     (value,),
                 )
-        self.assertEqual(self.start(), (START, self.root, None, self.project))
+        self.assertEqual(self.start(), (START, str(self.root), None, self.project))
 
     def test_legacy_and_bad_ids(self):
         self.path.unlink()
@@ -126,10 +126,10 @@ class Launch(PrefixFixture):
             dict(initial, timestamp="2023-11-14T22:13:22Z"),
         )
         self.assertEqual(
-            self.start(), (1700000001000000000, self.root, memory, self.project)
+            self.start(), (1700000001000000000, str(self.root), memory, self.project)
         )
         self.write(self.mark, initial)
-        self.assertEqual(self.start(), (START, self.root, None, self.project))
+        self.assertEqual(self.start(), (START, str(self.root), None, self.project))
 
     def test_invalid_latest_launch_or_transcript(self):
         for stamp in (
@@ -170,3 +170,152 @@ class Launch(PrefixFixture):
 
         with patch("json.loads", replace):
             self.assertEqual(self.start(), "prefix_unknown")
+
+
+class Changes(PrefixFixture):
+    def setUp(self):
+        super().setUp()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.mark["cwd"] = str(self.work)
+        self.agent["worktreeId"] = "example::" + str(self.work)
+        self.write(self.mark)
+
+    def check(self):
+        return k.prefix_changes(self.start(), self.claude, self.user)
+
+    def boundary(self, path):
+        for offset, expected in ((-1, None), (0, None), (1, "prefix_changed")):
+            with self.subTest(path=path.name, offset=offset):
+                os.utime(path, ns=(START, START + offset), follow_symlinks=False)
+                self.assertEqual(self.check(), expected)
+        path.unlink()
+
+    def test_files(self):
+        self.assertIsNone(self.check())
+        for base, names in (
+            (self.claude, ["settings.json", "settings.local.json", "CLAUDE.md"]),
+            (
+                self.work,
+                [
+                    "CLAUDE.md",
+                    "AGENTS.md",
+                    ".claude/CLAUDE.md",
+                    ".claude/settings.json",
+                    ".claude/settings.local.json",
+                    ".mcp.json",
+                ],
+            ),
+            (self.project, ["memory/MEMORY.md"]),
+        ):
+            for name in names:
+                path = base / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+                self.boundary(path)
+
+    def test_skills_and_links(self):
+        for base in (self.claude, self.work / ".claude"):
+            skills = base / "skills"
+            for name in ("demo/README.md", ".hidden/SKILL.md", "demo/nested/SKILL.md"):
+                path = skills / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            self.assertIsNone(self.check())
+            definition = skills / "demo/SKILL.md"
+            definition.touch()
+            self.boundary(definition)
+            target = base / "elsewhere"
+            target.mkdir()
+            link = skills / "shared"
+            link.symlink_to(target)
+            self.boundary(link)
+            link.symlink_to(target)
+            os.utime(link, ns=(START, START), follow_symlinks=False)
+            source = target / "SKILL.md"
+            source.touch()
+            self.boundary(source)
+            definition.symlink_to(target / "file")
+            (target / "file").touch()
+            os.utime(definition, ns=(START, START), follow_symlinks=False)
+            self.boundary(target / "file")
+            self.assertEqual(self.check(), "prefix_unknown")
+            definition.unlink()
+
+    def test_explicit_memory_and_failures(self):
+        memory = self.root / "separate/MEMORY.md"
+        memory.parent.mkdir()
+        self.mark["attachment"]["files"] = [dict(type="AutoMem", path=str(memory))]
+        self.write(self.mark)
+        self.assertEqual(self.check(), "prefix_unknown")
+        memory.touch()
+        self.boundary(memory)
+        self.write(dict(self.mark, attachment=dict(type="instructions")))
+        loop = self.work / "AGENTS.md"
+        loop.symlink_to(loop)
+        self.assertEqual(self.check(), "prefix_unknown")
+        (self.claude / "settings.json").touch()
+        self.assertEqual(self.check(), "prefix_changed")
+        loop.unlink()
+        (self.claude / "settings.json").unlink()
+        (self.claude / "skills").mkdir()
+        with patch.object(Path, "iterdir", side_effect=PermissionError):
+            start = k.PrefixStart(START, str(self.work), None, self.project)
+            self.assertEqual(
+                k.prefix_changes(start, self.claude, self.user), "prefix_unknown"
+            )
+
+    def test_mcp_maps(self):
+        servers = {"sample": {"command": "secret-value"}}
+        for data in (
+            {},
+            {"mcpServers": {}},
+            {"projects": {"other": {"mcpServers": servers}}},
+        ):
+            self.user.write_text(json.dumps(data))
+            self.assertIsNone(self.check())
+        for data in (
+            [],
+            {"projects": None},
+            {"mcpServers": "bad"},
+            {"projects": {str(self.work): {"mcpServers": []}}},
+        ):
+            self.user.write_text(json.dumps(data))
+            self.assertEqual(self.check(), "prefix_unknown")
+        self.user.write_text("broken")
+        self.assertEqual(self.check(), "prefix_unknown")
+        for data in (
+            {"mcpServers": servers},
+            {"projects": {str(self.work): {"mcpServers": servers}}},
+        ):
+            self.user.write_text(json.dumps(data))
+            self.boundary(self.user)
+
+    def test_mcp_uses_recorded_spelling_and_skips_unrelated_link(self):
+        spelling = str(self.work) + "/"
+        self.write(dict(self.mark, cwd=spelling))
+        target = self.root / "settings"
+        target.write_text("{}")
+        self.user.symlink_to(target)
+        self.assertIsNone(self.check())
+        target.write_text(
+            json.dumps({"projects": {spelling: {"mcpServers": {"sample": {}}}}})
+        )
+        self.assertEqual(self.check(), "prefix_changed")
+        self.user.unlink()
+        self.user.mkdir()
+        self.assertEqual(self.check(), "prefix_unknown")
+
+    def test_skill_disappears_while_scanning(self):
+        skill = self.claude / "skills" / "demo"
+        skill.mkdir(parents=True)
+        original = Path.iterdir
+
+        def entries(path):
+            for child in original(path):
+                if child == skill:
+                    child.rmdir()
+                yield child
+
+        with patch.object(Path, "iterdir", entries):
+            self.assertEqual(self.check(), "prefix_unknown")

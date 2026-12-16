@@ -193,7 +193,7 @@ def compact_hint(cli, sid):
 
 class PrefixStart(NamedTuple):
     ns: int
-    cwd: Path
+    cwd: str
     memory: Path | None
     project: Path
 
@@ -317,16 +317,107 @@ def prefix_start(latest, worktree, directory, now):
         ns = timestamp_ns(stamp)
         if not 0 < ns <= min(completed, now) * 1_000_000:
             raise ValueError
-        cwd = Path(cwd)
-        if not cwd.is_absolute() or not stat.S_ISDIR(cwd.stat().st_mode):
+        location = Path(cwd)
+        if not location.is_absolute() or not stat.S_ISDIR(location.stat().st_mode):
             raise ValueError
         if isinstance(worktree, str) and "::" in worktree:
             expected = Path(worktree.partition("::")[2])
-            if expected.is_absolute() and not cwd.samefile(expected):
+            if expected.is_absolute() and not location.samefile(expected):
                 raise ValueError
         return PrefixStart(ns, cwd, memory, path.parent)
     except PREFIX_ERRORS:
         return "prefix_unknown"
+
+
+def mapping(data):
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
+def has_mcp(path, cwd):
+    with regular_reader(path, follow=True) as stream:
+        data = mapping(json.load(stream))
+    projects = mapping(data.get("projects", {}))
+    local = mapping(projects.get(cwd, {}))
+    global_servers = mapping(data.get("mcpServers", {}))
+    local_servers = mapping(local.get("mcpServers", {}))
+    return bool(global_servers or local_servers)
+
+
+class PrefixScan:
+    def __init__(self, start):
+        self.start = start
+        self.changed = False
+        self.unknown = False
+
+    def inspect(self, path, directory=False, required=False, mcp=False):
+        try:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if required:
+                    self.unknown = True
+                return False
+            link = stat.S_ISLNK(info.st_mode)
+            target = path.stat() if link else info
+            valid = stat.S_ISDIR if directory else stat.S_ISREG
+            if not valid(target.st_mode):
+                raise ValueError
+            if mcp and not has_mcp(path, self.start.cwd):
+                return True
+            if link and info.st_mtime_ns > self.start.ns:
+                self.changed = True
+            if not directory and target.st_mtime_ns > self.start.ns:
+                self.changed = True
+            return True
+        except PREFIX_ERRORS:
+            self.unknown = True
+            return False
+
+    def skills(self, root):
+        if not self.inspect(root, directory=True):
+            return
+        try:
+            for child in root.iterdir():
+                if child.name.startswith("."):
+                    continue
+                try:
+                    mode = child.lstat().st_mode
+                    if stat.S_ISREG(mode):
+                        continue
+                    if self.inspect(child, directory=True, required=True):
+                        self.inspect(child / "SKILL.md")
+                except PREFIX_ERRORS:
+                    self.unknown = True
+        except PREFIX_ERRORS:
+            self.unknown = True
+
+
+def prefix_changes(start, directory, user):
+    if not isinstance(start, PrefixStart):
+        return start
+    scan = PrefixScan(start)
+    cwd = Path(start.cwd)
+    scan.inspect(cwd, directory=True, required=True)
+    scan.inspect(user, mcp=True)
+    for base in (directory, cwd / ".claude"):
+        if scan.inspect(base, directory=True):
+            for name in ("settings.json", "settings.local.json", "CLAUDE.md"):
+                scan.inspect(base / name)
+            scan.skills(base / "skills")
+    for name in ("CLAUDE.md", "AGENTS.md", ".mcp.json"):
+        scan.inspect(cwd / name)
+    if start.memory:
+        scan.inspect(start.memory.parent, directory=True, required=True)
+        scan.inspect(start.memory, required=True)
+    elif scan.inspect(start.project / "memory", directory=True):
+        scan.inspect(start.project / "memory/MEMORY.md")
+    if scan.changed:
+        return "prefix_changed"
+    if scan.unknown:
+        return "prefix_unknown"
+    return None
 
 
 def tick(root, state, config, cli, clock):
