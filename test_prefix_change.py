@@ -692,7 +692,7 @@ class Command(PrefixFixture):
                 redirect_stdout(output),
                 redirect_stderr(output),
                 patch("time.time_ns", return_value=NOW * 1000000),
-                patch.object(k, "orca", lambda *cmd, command: self.cli(*cmd)),
+                patch.object(k.Cli, "__call__", lambda _, *cmd: self.cli(*cmd)),
             ):
                 try:
                     code = k.main()

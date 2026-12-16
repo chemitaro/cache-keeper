@@ -14,7 +14,6 @@ import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 
@@ -847,6 +846,8 @@ def send(
         return "unsafe_c"
     if not start <= (now - a["updatedAt"]) / MINUTE < config.get("end", 59):
         return "expired"
+    if isinstance(cli, Cli):
+        cli.available()
     with log:
         if not log.execute(
             "insert or ignore into attempts(session_id,epoch,updated_ms,result) values(?,?,?,'unknown')",
@@ -937,16 +938,51 @@ def load_config(path):
 DEFAULT_CLI = "/Applications/Orca.app/Contents/Resources/bin/orca"
 
 
-def orca(*args, command=DEFAULT_CLI):
-    try:
-        p = subprocess.run(
-            [command, *args, "--json", "--environment", "local"],
-            capture_output=True,
-            timeout=15,
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired:
-        raise TimeoutError from None
+class BudgetExhausted(Exception):
+    pass
+
+
+class Cli:
+    READS = {
+        ("orchestration", "worker-list"), ("bot", "list"), ("bot", "chats"),
+        ("agent", "list"), ("agent", "read"), ("agent", "wait"),
+    }
+
+    def __init__(self, command=DEFAULT_CLI):
+        self.command = command
+        self.calls = self.retries = self.elapsed_ns = 0
+        self.exhausted = False
+
+    def available(self):
+        remaining = 180_000_000_000 - self.elapsed_ns
+        if self.calls >= 256 or remaining <= 0:
+            self.exhausted = True
+            raise BudgetExhausted
+        return min(15, remaining / 1_000_000_000)
+
+    def __call__(self, *args):
+        for retry in (False, True):
+            timeout = self.available()
+            self.calls += 1
+            self.retries += retry
+            start = time.monotonic_ns()
+            try:
+                p = subprocess.run(
+                    [self.command, *args, "--json", "--environment", "local"],
+                    capture_output=True,
+                    timeout=timeout,
+                    stdin=subprocess.DEVNULL,
+                )
+            except subprocess.TimeoutExpired:
+                if retry or args[:2] not in self.READS:
+                    raise TimeoutError from None
+                continue
+            finally:
+                self.elapsed_ns += time.monotonic_ns() - start
+            return response(p, args)
+
+
+def response(p, args):
     data = json.loads(p.stdout)
     if p.returncode or data.get("ok") is not True:
         if args[:2] == ("agent", "send"):
@@ -991,7 +1027,7 @@ def main():
             args.orca_dir or home / "Library/Application Support/Orca",
             args.state_dir or home / ".local/state/cache-keeper",
             config,
-            partial(orca, command=args.orca_cli),
+            Cli(args.orca_cli),
             lambda: time.time_ns() // 1000000,
             args.claude_dir,
             args.claude_json,
@@ -999,6 +1035,7 @@ def main():
     except BlockingIOError:
         return 75
     except (
+        BudgetExhausted,
         ValueError,
         OSError,
         sqlite3.Error,
