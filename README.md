@@ -265,7 +265,7 @@ EOF
 | `safety`、`result` | 送信前の安全確認、結果（`observe`、`sent`、`pending` など） |
 | `send_ms`、`send_c` | 送信の直前に時刻を確かめたときだけ、その時刻と c |
 
-値が分からないときは `null` です。SQLite とは別に書くため、異常終了したときに両者がそろう保証はありません。
+値が分からないときは `null` です。全項目の定義と1週間の評価の仕方は [docs/evaluation.md](docs/evaluation.md) にあります。SQLite とは別に書くため、異常終了したときに両者がそろう保証はありません。
 
 ## 未確定の送信
 
