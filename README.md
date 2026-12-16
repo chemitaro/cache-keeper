@@ -1,6 +1,6 @@
 # cache-keeper
 
-Orca のローカルの会話を定期的に巡回し、プロンプトキャッシュの期限が近い Claude Code の会話にだけ、短い定型文を送って起こすための単一スクリプトです。初期設定は観測だけで、何も送信しません。
+Orca のローカルの会話を5分ごとに巡回し、プロンプトキャッシュの期限が近い Claude Code の会話にだけ、短い定型文を送って起こすための単一スクリプトです。初期設定は観測だけで、何も送信しません。
 
 キャッシュの命中や費用の削減は保証しません。送信した定型文は通常の入力として扱われ、その応答にも利用料金や利用枠がかかります。
 
@@ -10,18 +10,19 @@ Orca のローカルの会話を定期的に巡回し、プロンプトキャッ
 
 | ファイル | 内容 |
 |---|---|
-| `keeper.py` | 本体。1回の起動で1巡だけ巡回して終了する。標準ライブラリだけを使う |
+| `keeper.py` | 本体。既定は1回の起動で1巡だけ巡回して終了する。`--daemon` を付けると常駐し、壁時計の5分ごとに巡回する。標準ライブラリだけを使う |
 | `test_keeper.py` | 合成のデータベースと偽の Orca CLI を使う試験 |
 | `test_prefix_change.py` | 合成の Claude Code の記録と仮の設定ファイルを使う、先頭の変更の検査の試験 |
+| `test_schedule.py` | 仮想の時計、偽の CLI、合成のデータベースを使う、常駐・CLI の上限・判断の一括保存・巡回の記録の試験 |
 | `config.example.json` | 観測専用の設定例 |
-| `com.chemitaro.cache-keeper.plist.template` | 300秒ごとに起動する LaunchAgent のテンプレート |
+| `com.chemitaro.cache-keeper.plist.template` | 常駐させる LaunchAgent のテンプレート（`KeepAlive`） |
 | `.github/workflows/tests.yml` | push と pull request で全試験を実行する GitHub Actions |
 
 ## 前提
 
-- macOS（定期起動は launchd を使う）。Linux は試験の実行だけを想定しています。
+- macOS（常駐は launchd を使う）。Linux は試験の実行だけを想定しています。
 - Python 3.10 以上。Python 付属の SQLite が JSON 関数（`json_extract`）を使えること。
-- 起動中の Orca と、そのローカル CLI（既定は `/Applications/Orca.app/Contents/Resources/bin/orca`）。CLI は `--json --environment local` を付けて引数の配列で直接起動し、15秒で打ち切ります。
+- 起動中の Orca と、そのローカル CLI（既定は `/Applications/Orca.app/Contents/Resources/bin/orca`）。CLI は `--json --environment local` を付けて引数の配列で直接起動します。1巡の上限は後述の「CLI の上限」のとおりです。
 - Orca のデータベース `agent-session-domain.db` と `orchestration.db` を読み取り専用（`mode=ro`）で開きます。
 - Claude Code の設定ディレクトリ（既定 `~/.claude`）と `~/.claude.json` を、先頭の変更の検査のために読み取り専用で参照します。
 - 送信先は Claude Code の会話だけです。
@@ -30,13 +31,15 @@ Orca のローカルの会話を定期的に巡回し、プロンプトキャッ
 
 ## 費用
 
-巡回そのものはローカルの CLI とデータベースだけを使い、外部の有料 API を呼びません。送信を有効にした場合だけ、1回の送信ごとに Claude Code の1ターン分の利用料金または利用枠がかかります。1巡の送信は最大10件です。
+巡回そのものはローカルの CLI とデータベースだけを使い、外部の有料 API を呼びません。常駐中の待機は1秒ごとに時計を読むだけで、料金はかかりません。送信を有効にした場合だけ、1回の送信ごとに Claude Code の1ターン分の利用料金または利用枠がかかります。1巡の送信は最大10件です。
+
+常駐では、前の巡回の終了を待って300秒数える旧版より巡回の回数が増え得ます。送信の条件と1回あたりの料金は変わりませんが、窓を見る機会が増える分、送信の回数は増え得ます。
 
 ## 動き
 
-1回の起動で次を行います。時刻はすべて Unix ミリ秒で扱います。
+1巡で次を行います。時刻はすべて Unix ミリ秒で扱います。
 
-1. 状態ディレクトリを所有者だけが使える権限で用意し、`tick.lock` を排他で取ります。取れなければ終了値 `75` で終わります。
+1. 状態ディレクトリを所有者だけが使える権限で用意し、`tick.lock` を排他で取ります。取れなければその巡回は終了値 `75` です。
 2. 未確定の送信が台帳に残っていれば、観測中でも照会を続けます。
 3. Orca の会話（Claude、Codex、Antigravity の chat）ごとに、更新からの分 b、実作業からの分 a、最新の完了したターンからの分 c を求め、起こすか（wake）、寝かせるか（sleep）、見送るかを判断します。判断は `stage1.jsonl` と台帳の `decisions` に残します。
 4. 送信の条件をすべて満たした会話にだけ、`message` の定型文を送ります。`/compact` などのコマンドは送りません。
@@ -49,6 +52,31 @@ Orca のローカルの会話を定期的に巡回し、プロンプトキャッ
 - 同じ世代に未確定の送信が残る会話には送りません。
 - 判断の後に `exclude`、稼働中の定期パルス、`always` の順で最初に当てはまる制御を適用します。前の二つは抑止です。`always` は、窓の中で done、世代と受理が分かっている会話を、圧縮済みでも wake にします。
 - 制御の後も wake で、c の安全確認を通った Claude の会話は、キャッシュの先頭に関わる変更を検査します（後述）。変更があれば `prefix_changed`、確かめられなければ `prefix_unknown` で送りません。`always` でも覆せません。
+
+### 常駐と巡回の予定
+
+`--daemon` を付けると常駐し、各時の00、05、…、55分（Unix ミリ秒で300000の倍数）を巡回の予定にします。前の巡回の終了から待ち時間を数えないので、処理時間の分だけ開始が遅れていくことはありません。`--daemon` を付けない手動の実行は、従来どおり1巡して終わります。
+
+- 起動・再起動の後は、現在より後の最初の予定から始めます。起動より前の予定や、再起動で中断した巡回はやり直しません。
+- 次の予定までは最大1秒ずつ待ち、そのたびに時計を読み直します。
+- 巡回が次の予定を越えて続いたら、終了時刻より前の予定を飛ばし（`overrun`）、終了の直後に追いかけて実行しません。たとえば12:00に始めて12:07:51に終われば、12:05を飛ばして12:10に巡回します。予定ちょうどに終われば、その予定は実行します。
+- 睡眠や時計の前進で予定を過ぎていたら、現在以前で最新の予定だけを実行し、それより古い予定は飛ばします（`delayed`）。まとめて連続実行はしません。時計が戻ったときは処理済みの予定を繰り返さず、次の予定まで待ちます。大きく戻ると、その分だけ巡回しない時間が続きます。
+- 巡回ごとに設定を読み直します。設定の変更は次の巡回から反映され、実行中の巡回や送信は取り消せません。設定が不正ならその巡回は送信せずに終了値 `64` を記録し、前の設定も使いません。直せば次の巡回から再開します。
+- 巡回の終了値（`0`、`1`、`2`、`64`、`75`）は記録して、次の予定へ進みます。
+- 常駐同士は `daemon.lock` で排他します。巡回の中では手動の実行と同じ `tick.lock` を取るので、手動の実行と重なった側はその回を終了値 `75` で終えます。待機中は `tick.lock` を持たないので、手動の観測はそのまま実行できます。
+- `SIGTERM` を受けると新しい巡回を始めず、待機中なら1秒以内に終了値 `0` で終わります。実行中の巡回は最後まで続けることがあります。
+- 巡回の記録（`schedule.jsonl`）を書けない、または想定外の例外が起きたときは、固定の診断を標準エラーに出して終了値 `1` で終わり、launchd の再起動に任せます。
+- 常駐は起動したときの `keeper.py` を使い続けます。本体を更新したら、後述の「本体を更新したとき」の手順で登録し直します。
+
+LaunchAgent は `KeepAlive` で常駐を保ち、終了すると終了値にかかわらず再起動します。短い間隔で終了を繰り返すと、launchd が再起動を遅らせます。`launchctl kill` やプロセスの終了だけでは再起動するので、止めるときは後述の「停止」の手順で登録を解除します。
+
+### CLI の上限
+
+手動・常駐とも、1巡のすべての Orca CLI の呼び出し（初期の一覧と全ページ、bot ごとの取得、未確定の照会、worker の再確認、手掛かり、送信直前の一覧、送信と待機）で次の上限を共有します。
+
+- 試行は再試行を含めて最大256回、待ち時間は合計180秒です。各試行の打ち切りは、15秒と残り時間の短い方です。
+- 読み取り（`orchestration worker-list`、`bot list`、`bot chats`、`agent list`、`agent read`、`agent wait`）がタイムアウトしたときだけ、同じ引数で直ちに1回やり直します。不正な応答やエラーの応答はやり直しません。送信（`agent send`）は理由を問わず一度だけです。
+- 上限に達したら、その巡回の残りの判断をやめて終了値 `1` で終わります。取得途中の一覧では判断も送信もしません。送信の予約の前に送信1回分の枠と残り時間を確かめ、足りなければ送りません。予約した後の送信の応答が分からなければ、従来どおり未確定として次の巡回で照会します。
 
 ### 送信の条件
 
@@ -131,16 +159,17 @@ Claude Code は、読み込んだ設定による道具の許可と MCP の構成
 
 | 引数 | 省略したとき | 指定したとき |
 |---|---|---|
+| `--daemon` | 1巡して終了する | 常駐し、5分ごとの予定で巡回する |
 | `--orca-cli` | `/Applications/Orca.app/Contents/Resources/bin/orca` | その実行ファイルを使う |
 | `--orca-dir` | `~/Library/Application Support/Orca` | `agent-session-domain.db` と `orchestration.db` の親ディレクトリ |
-| `--state-dir` | `~/.local/state/cache-keeper` | `tick.lock`、`keeper.sqlite3`、`stage1.jsonl` の親ディレクトリ |
+| `--state-dir` | `~/.local/state/cache-keeper` | `tick.lock`、`keeper.sqlite3`、`stage1.jsonl`、`daemon.lock`、`schedule.jsonl` の親ディレクトリ |
 | `--config` | 空の設定（観測だけ） | その JSON だけを読む |
 | `--claude-dir` | `~/.claude` | Claude Code のユーザー設定と `projects` の親ディレクトリ |
 | `--claude-json` | `~/.claude.json` | ユーザーとプロジェクトの MCP 設定を含むファイル |
 
-- `--config` を省いた手動の実行は、送信できる設定ファイルがあっても読まずに観測だけを行います。定期起動の plist は `--config ~/.config/cache-keeper/config.json` の絶対パスを明示します。
+- `--config` を省いた手動の実行は、送信できる設定ファイルがあっても読まずに観測だけを行います。常駐の plist は `--config ~/.config/cache-keeper/config.json` の絶対パスと `--daemon` を明示します。
 - 指定した値はそのまま使い、失敗しても既定の場所で再試行しません。絶対パスで指定してください。`--claude-dir` と `--claude-json` は絶対パスでなければ終了値 `2` で終わります。`--claude-dir` の指定先がなければ、検査する会話は `prefix_unknown` で保留されます。`--claude-json` の指定先がなければ MCP の設定がないものとして扱います。
-- `--claude-dir` と `--claude-json` は別々に既定へ戻ります。Claude Code の設定を既定と違う場所に置いている場合は両方を確かめ、定期起動の plist にも同じ引数を足してください。例：`python3 -B keeper.py --claude-dir /path/to/claude-config --claude-json /path/to/claude.json`
+- `--claude-dir` と `--claude-json` は別々に既定へ戻ります。Claude Code の設定を既定と違う場所に置いている場合は両方を確かめ、常駐の plist にも同じ引数を足してください（旧版からの移行では手順6で引き継ぎます）。例：`python3 -B keeper.py --claude-dir /path/to/claude-config --claude-json /path/to/claude.json`
 - Claude の記録や設定の内容、パス、Claude の識別子は記録にも出力にも残しません。
 - `--orca-cli` には信頼できる実行ファイルだけを指定してください。
 - 台帳と排他は状態ディレクトリごとです。同じ Orca を複数の状態ディレクトリから巡回しないでください。記録の読み手にも同じ状態ディレクトリを設定します。
@@ -150,12 +179,20 @@ Claude Code は、読み込んだ設定による道具の許可と MCP の構成
 | 値 | 意味 |
 |---|---|
 | `0` | 正常 |
-| `1` | Orca の CLI・データベースからの取得、または状態の保存に失敗した |
+| `1` | Orca の CLI・データベースからの取得、または状態の保存に失敗した。CLI の上限に達した |
 | `2` | 送信が未確定・競合・失敗した、未確定の照会が終わっていない、または引数の誤り |
 | `64` | 設定が不正 |
 | `75` | ほかの巡回が実行中（排他を取れない） |
 
 途中まで書いた記録は消しません。
+
+上の表は手動の実行と、常駐の各巡回の終了値です。常駐の巡回の終了値は `schedule.jsonl` の `finish` に残ります。常駐そのものの終了値は次のとおりで、どれでも launchd が再起動します。
+
+| 値 | 意味 |
+|---|---|
+| `0` | `SIGTERM` を受けて止まった |
+| `1` | 状態ディレクトリ、`schedule.jsonl` の書き込み、または想定外の例外で続けられない |
+| `75` | ほかの常駐が `daemon.lock` を持っている |
 
 ## 導入
 
@@ -216,11 +253,11 @@ PY
 plutil -lint ~/.config/cache-keeper/com.chemitaro.cache-keeper.plist
 ```
 
-生成された plist は、ラベル `com.chemitaro.cache-keeper`、Python の `-IB`、300秒ごとの起動（`StartInterval`）を保ちます。
+生成された plist は、ラベル `com.chemitaro.cache-keeper`、Python の `-IB`、`--config` とその値の後ろの `--daemon`、常駐と再起動（`KeepAlive`）、`ProcessType` の `Standard` を指定します。旧版の `StartInterval` や `StartCalendarInterval` はなく、併用しません。
 
 ### 4. 登録する
 
-同じラベルの二重登録はしません。まず未登録で、配置先にファイルがないことを確かめます。
+同じラベルの二重登録はしません。旧版を登録している場合はここでなく、後述の「旧版からの移行」に従います。まず未登録で、配置先にファイルがないことを確かめます。
 
 ```sh
 launchctl print gui/$(id -u)/com.chemitaro.cache-keeper >/dev/null 2>&1 \
@@ -238,18 +275,18 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.chemitaro.cache-keep
 launchctl print gui/$(id -u)/com.chemitaro.cache-keeper
 ```
 
-`launchctl print` の `last exit code` と `stage1.jsonl` の追記で、定期起動を確かめます。
+`launchctl print` の `state = running` と、次の予定から `schedule.jsonl` に `start` と `finish` が追記されることで常駐を確かめます。常駐は予定の間も待機して動き続けるので、待機中も `running` のままです。
 
 ### 5. 送信を有効にする
 
-観測の結果と送信記録の読み手を確かめたうえで、設定の `send` と `owner_log_ready` を `true`、`verified` を `["claude"]` にして保存します。次の起動から反映されます。
+観測の結果と送信記録の読み手を確かめたうえで、設定の `send` と `owner_log_ready` を `true`、`verified` を `["claude"]` にして保存します。次の巡回から反映されます。
 
 ## 停止
 
-停止は二段階です。どちらでも台帳と `stage1.jsonl` は消しません。すでに送った定型文や、送信中のものは取り消せません。
+停止は二段階です。どちらでも台帳、`stage1.jsonl`、`schedule.jsonl` は消しません。すでに送った定型文や、送信中のものは取り消せません。
 
-1. 送信の停止：設定の `send` を `false` にして保存します。次の起動から送らなくなり、観測と未確定の送信の照会は続きます。
-2. 完全な停止：登録を解除し、解除を確かめてから plist を退避します。
+1. 送信の停止：設定の `send` を `false` にして保存します。次の巡回から送らなくなります。実行中の巡回の送信は止まりません。観測と未確定の送信の照会は続きます。
+2. 完全な停止：登録を解除し、解除を確かめてから plist を `~/Library/LaunchAgents` の外へ退避します。退避しないと、次のログインで再び登録されて常駐します。
 
 ```sh
 launchctl bootout gui/$(id -u)/com.chemitaro.cache-keeper
@@ -258,15 +295,200 @@ launchctl print gui/$(id -u)/com.chemitaro.cache-keeper >/dev/null 2>&1 \
 mv ~/Library/LaunchAgents/com.chemitaro.cache-keeper.plist ~/.config/cache-keeper/com.chemitaro.cache-keeper.plist.disabled
 ```
 
+「登録は解除されています」が表示されなければ、plist を動かさずに原因を確かめます。解除すると常駐に `SIGTERM` が届き、待機中なら1秒以内に止まります。巡回の途中なら完了まで続くか、launchd の待ち時間を過ぎると強制終了されます。強制終了で残った未確定の送信は、再開後の巡回で照会します。
+
+再開するときは、退避した plist を配置先に戻して「導入」の4と同じく登録します。
+
+### 本体を更新したとき
+
+常駐は起動したときの `keeper.py` を使い続けるので、本体を更新したら登録し直します。設定の変更だけなら不要です。テンプレートが変わった版では、「旧版からの移行」に従って plist も作り直します。
+
+```sh
+launchctl bootout gui/$(id -u)/com.chemitaro.cache-keeper
+launchctl print gui/$(id -u)/com.chemitaro.cache-keeper >/dev/null 2>&1 \
+  || launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.chemitaro.cache-keeper.plist
+launchctl print gui/$(id -u)/com.chemitaro.cache-keeper
+```
+
+## 旧版からの移行
+
+旧版（`StartInterval` で300秒ごとに起動する plist）を登録している環境を、同じ台帳と状態ディレクトリのまま常駐へ切り替える手順です。リポジトリを置いたディレクトリで、同じシェルで続けて実行します。各手順の確認が表示されなければ、先に進まずに止めます。台帳、記録、設定は消しません。
+
+```sh
+label=gui/$(id -u)/com.chemitaro.cache-keeper
+agent=~/Library/LaunchAgents/com.chemitaro.cache-keeper.plist
+generated=~/.config/cache-keeper/com.chemitaro.cache-keeper.plist
+config=~/.config/cache-keeper/config.json
+backup=~/.config/cache-keeper/backup-$(date +%Y%m%d%H%M%S)
+echo "$backup"
+```
+
+表示された退避先は、旧版へ戻すときに使うので控えます。
+
+### 1. 送信を止める
+
+設定の `send` を `false` にして保存し、確かめます。旧版では次の起動から反映され、実行中の巡回の送信は取り消せません。
+
+```sh
+python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("send", False) is not False)' "$config" \
+  && echo "送信は止まっています"
+```
+
+### 2. 登録を解除する
+
+```sh
+launchctl bootout "$label"
+launchctl print "$label" >/dev/null 2>&1 || echo "登録は解除されています"
+```
+
+巡回の途中で解除すると、その巡回は中断されることがあります。未確定の送信は台帳に残り、次の巡回で照会します。
+
+### 3. 旧版の plist を退避する
+
+配置先と生成先の旧版の plist を、上書きせずに退避先へ移します。退避先がすでにあれば失敗します。
+
+```sh
+mkdir -m 700 "$backup" \
+  && { test ! -e "$agent" || mv -n "$agent" "$backup/launchagents.plist"; } \
+  && { test ! -e "$generated" || mv -n "$generated" "$backup/generated.plist"; } \
+  && test ! -e "$agent" && test ! -e "$generated" \
+  && ls "$backup" && echo "退避しました"
+```
+
+### 4. 旧版の本体を控える
+
+```sh
+cp -p keeper.py com.chemitaro.cache-keeper.plist.template "$backup/" && echo "本体を控えました"
+git rev-parse HEAD > "$backup/version"
+```
+
+Git で取得していない場合、2行目の失敗は無視してかまいません。
+
+### 5. 新版へ切り替える
+
+新版を取得し（`git pull --ff-only` など）、常駐に対応していることを確かめます。続けて、旧版の plist と同じ引数で手動の観測を1回行います（手順1で送信は止めてあります）。
+
+```sh
+python3 -IB keeper.py --help | grep -q -- --daemon && echo "新版です"
+python3 -B keeper.py --config "$config"; echo "exit=$?"
+```
+
+旧版の plist に `--state-dir` などの個別の引数があれば、手動の観測にも同じ引数を付けます。
+
+### 6. 常駐の plist を生成し、個別の引数を引き継ぐ
+
+「導入」の3の生成のスクリプトと `plutil -lint` を実行します（生成先は手順3で空けてあります）。続けて、旧版の plist で `--config` とその値の後ろに足していた引数（`--state-dir`、`--orca-cli`、`--orca-dir`、`--claude-dir`、`--claude-json`）を、同じ順で `--daemon` の後ろへ写します。状態ディレクトリを変えていた場合、同じ台帳を使い続けるにはこの引継ぎが必要です。旧版の plist が配置先になかった場合は、1つ目の引数を `"$backup/generated.plist"` にします。
+
+```sh
+python3 -I - "$backup/launchagents.plist" "$generated" <<'ARGS'
+import plistlib
+import sys
+from pathlib import Path
+
+old = plistlib.loads(Path(sys.argv[1]).read_bytes())["ProgramArguments"]
+out = Path(sys.argv[2])
+job = plistlib.loads(out.read_bytes())
+new = job["ProgramArguments"]
+if len(old) < 5 or old[1] != "-IB" or old[3] != "--config" or "--daemon" in old:
+    sys.exit("旧版の plist の形が想定と違います。引数を手で確かめてください")
+if old[4] != new[4]:
+    sys.exit("設定の場所が旧版と違います")
+job["ProgramArguments"] = new + old[5:]
+out.write_bytes(plistlib.dumps(job))
+print("引き継いだ引数:", old[5:])
+ARGS
+plutil -lint "$generated" && plutil -p "$generated"
+```
+
+### 7. 登録して確かめる
+
+「導入」の4と同じく、未登録で配置先にファイルがないことを確かめてから、配置・登録します。
+
+```sh
+if launchctl print "$label" >/dev/null 2>&1; then
+  echo "登録済みです。手順2に戻ります"
+elif test -e "$agent"; then
+  echo "配置先にファイルがあります。手順3に戻ります"
+else
+  install -m 644 "$generated" "$agent" \
+    && launchctl bootstrap gui/$(id -u) "$agent" \
+    && launchctl print "$label"
+fi
+```
+
+`launchctl print` が表示されない、`state = running` でない、または引数に `--daemon` と引き継いだ引数がなければ、手順2から戻って原因を確かめます。
+
+### 8. 複数の予定で観測する
+
+予定を3回以上（15分以上）待ってから、同じ状態ディレクトリの記録を確かめます（既定以外の場所なら読み替えます）。
+
+```sh
+tail -n 8 ~/.local/state/cache-keeper/schedule.jsonl
+tail -n 3 ~/.local/state/cache-keeper/stage1.jsonl
+```
+
+- `start` の `scheduled_ms` が300000の倍数で5分ずつ進み、`tick_ms` との差（実開始の遅れ）が数秒程度である。
+- 各 `start` に同じ `tick_ms` の `finish` が続き、`exit_code` が `0` である（未確定の照会中は `2`）。`64` なら設定、`1` が続くなら Orca の CLI とデータベース、`75` が続くなら手動の実行やほかの登録との重なりを確かめる。
+- `skip` があれば、`overrun` は巡回が次の予定を越えたこと、`delayed` は睡眠などで予定に遅れたことを示す。
+- 常駐の判断の行に `scheduled_ms` が付いている。
+
+長めの集計と旧版との比較は [docs/evaluation.md](docs/evaluation.md) の「旧版との比較」で行います。
+
+### 9. 送信の再開を判断する
+
+観測に問題がなく、未確定の送信の照会が終わり（`exit_code` が `2` でない）、送信記録の読み手が動いていることを確かめてから、設定の `send` を `true` に戻します。次の巡回から送信します。判断できなければ観測のまま続けるか、次の「旧版へ戻す」に従います。
+
+## 旧版へ戻す
+
+移行の退避先を使い、旧版の本体と旧版の plist を対で戻します。台帳、`stage1.jsonl`、`schedule.jsonl` は巻き戻さず、旧版は同じ台帳（`user_version` が `1`）で照会と観測を続けます。旧版は `daemon.lock` と `schedule.jsonl` を使いません。すでに送った定型文は取り消せません。リポジトリを置いたディレクトリで実行します。
+
+```sh
+label=gui/$(id -u)/com.chemitaro.cache-keeper
+agent=~/Library/LaunchAgents/com.chemitaro.cache-keeper.plist
+generated=~/.config/cache-keeper/com.chemitaro.cache-keeper.plist
+config=~/.config/cache-keeper/config.json
+backup=~/.config/cache-keeper/backup-<移行の日時>
+```
+
+1. 送信を止め、登録を解除して確かめます。移行の1と2と同じです。
+2. 常駐の plist を退避します。
+
+   ```sh
+   { test ! -e "$agent" || mv -n "$agent" "$backup/daemon-launchagents.plist"; } \
+     && { test ! -e "$generated" || mv -n "$generated" "$backup/daemon-generated.plist"; } \
+     && test ! -e "$agent" && test ! -e "$generated" && echo "退避しました"
+   ```
+
+3. 旧版の本体を戻し、控えと一致することを確かめます。Git で取得した場合は `git switch --detach "$(cat "$backup/version")"`、そうでなければ控えを写します。
+
+   ```sh
+   cp -p "$backup/keeper.py" "$backup/com.chemitaro.cache-keeper.plist.template" .
+   cmp keeper.py "$backup/keeper.py" && echo "旧版の本体です"
+   ```
+
+4. 旧版の plist を戻して登録します。
+
+   ```sh
+   { test ! -e "$backup/generated.plist" || cp -p "$backup/generated.plist" "$generated"; } \
+     && plutil -lint "$backup/launchagents.plist" \
+     && install -m 644 "$backup/launchagents.plist" "$agent" \
+     && launchctl bootstrap gui/$(id -u) "$agent" \
+     && launchctl print "$label"
+   ```
+
+5. `launchctl print` と `stage1.jsonl` の追記で旧版の起動を確かめ、移行の9と同じ判断で送信を再開します。
+
 ## 記録
 
 状態ディレクトリ（既定 `~/.local/state/cache-keeper`）は所有者だけが読み書きできる `0700` で作られ、ファイルは umask `077` で作られます。所有者が違う、ほかの利用者に権限がある、ディレクトリ自体がシンボリックリンクである場合は使わずに終了値 `1` で終わります。記録は自動では削除しません。必要に応じて利用者が保管・削除してください。
 
 | ファイル | 内容 |
 |---|---|
-| `tick.lock` | 巡回の排他 |
+| `tick.lock` | 巡回の排他（手動と常駐の巡回で共通） |
+| `daemon.lock` | 常駐同士の排他 |
 | `keeper.sqlite3` | SQLite の台帳（`user_version` が `1`） |
 | `stage1.jsonl` | 判断ごとの記録（UTF-8、1判断1行、追記だけ） |
+| `schedule.jsonl` | 常駐の巡回ごとの開始・終了・飛ばしの記録（UTF-8、1事象1行、追記だけ） |
 
 ### 台帳 keeper.sqlite3
 
@@ -307,7 +529,8 @@ EOF
 
 | キー | 意味 |
 |---|---|
-| `tick_ms`、`at_ms` | 巡回の開始時刻、判断の時刻 |
+| `tick_ms`、`at_ms` | 巡回の実際の開始時刻、判断の時刻 |
+| `scheduled_ms` | 常駐の巡回の予定の時刻。手動の実行の行にはない |
 | `session_id`、`epoch`、`updated_ms` | 会話、世代、更新時刻 |
 | `state`、`role`、`provider` | 会話の状態、役割、提供元 |
 | `a`、`b`、`c` | 実作業・更新・最新の完了ターンからの分 |
@@ -320,9 +543,23 @@ EOF
 
 値が分からないときは `null` です。全項目の定義と1週間の評価の仕方は [docs/evaluation.md](docs/evaluation.md) にあります。SQLite とは別に書くため、異常終了したときに両者がそろう保証はありません。
 
+手動の実行は1判断ごとに台帳へ確定し、続けて `stage1.jsonl` に書きます。常駐の巡回は、判断を最大32件までまとめて台帳に確定してから、対応する行を順に `stage1.jsonl` へ追記します。同じ会話が巡回の中で再び出たとき、送信に進む前、巡回の終わりと取得の失敗のときにも確定します。送信の予約・受領の確定は従来どおりその場で行います。強制終了や電源断では確定前の最大32件の判断が両方から欠け、確定の後に `stage1.jsonl` だけが欠けることもあります。送信の根拠は台帳です。
+
+### 巡回の記録 schedule.jsonl
+
+常駐だけが、巡回ごとに次の行を追記します。会話や CLI の内容、パスは含みません。`scheduled_ms` は予定の時刻（Unix ミリ秒）です。
+
+| `event` | 項目 |
+|---|---|
+| `start` | `scheduled_ms`、`tick_ms`（実際の開始時刻。設定を読む前に書き、判断の行の `tick_ms` と同じ） |
+| `finish` | `scheduled_ms`、`tick_ms`、`duration_ms`（開始から終了までのミリ秒）、`exit_code`、`cli_calls`（CLI の試行数）、`cli_ms`（CLI の待ち時間の合計）、`retries`（再試行の数）、`budget_exhausted`（CLI の上限に達したか） |
+| `skip` | `scheduled_ms`、`count`、`reason`（`overrun` または `delayed`）。`scheduled_ms` から300000ずつ `count` 回の予定を飛ばした |
+
+`start` に同じ `tick_ms` の `finish` が続かない巡回は、強制終了されたか、終了を記録できなかったものです。成功には数えません。集計と旧版との比較は [docs/evaluation.md](docs/evaluation.md) にあります。
+
 ## 未確定の送信
 
-送信の受理が確かめられないとき（`unknown`、`pending`）は再送しません。同じ世代の会話には送らず、終了値 `2` を返し、以降の起動で照会を続けます。照会は `send` が `false` でも続きます。受理の要求 ID だけが分かっている場合は待ち、操作 ID も分かっていれば再び照合します。結果は `sent`、`unmatched`、`race`、`failed` などで台帳に残ります。
+送信の受理が確かめられないとき（`unknown`、`pending`）は再送しません。同じ世代の会話には送らず、終了値 `2` を返し、以降の巡回で照会を続けます。照会は `send` が `false` でも続きます。受理の要求 ID だけが分かっている場合は待ち、操作 ID も分かっていれば再び照合します。結果は `sent`、`unmatched`、`race`、`failed` などで台帳に残ります。
 
 ## 試験
 

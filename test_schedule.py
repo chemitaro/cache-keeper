@@ -5,13 +5,34 @@ import os
 import signal
 import sqlite3
 import subprocess
+import plistlib
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import keeper as k
 from test_keeper import ENABLED, EPOCH, NOW, SID, UPDATED, TickFixture
+
+FOLDER = Path(__file__).resolve().parent
+RUN = subprocess.run
+
+
+def block(path, opener, closer="\n", nth=0):
+    text = (FOLDER / path).read_text(encoding="utf-8")
+    start = -1
+    for _ in range(nth + 1):
+        start = text.index(opener, start + 1)
+    start += len(opener)
+    return text[start : text.index(closer, start)]
+
+
+def evaluate(*paths, env=None):
+    script = block("docs/evaluation.md", "<<'EVAL'\n", "\nEVAL\n")
+    return RUN([sys.executable, "-IB", "-", *map(str, paths)], input=script,
+               capture_output=True, text=True, env=env)
 
 
 class Fixture(TickFixture):
@@ -546,3 +567,67 @@ class Daemon(Fixture):
         self.assertEqual([e["duration_ms"] for e in self.events()[1::2]], [5000, 45000] * 6)
         self.assertEqual([r["in_window"] for r in rows], [False, True] + [False] * 10)
         self.assertTrue(all(b["at_ms"] - a["at_ms"] < 360000 for a, b in zip(rows, rows[1:])))
+
+    def test_guide_summarizes_daemon_records(self):
+        self.test_twelve_real_ticks_share_actual_start_and_keep_window()
+        done = evaluate(self.state / "stage1.jsonl", self.path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for line in (
+            "[共通] 判断のある巡回 12 壊れた行 0",
+            "[共通] 360秒以上の判断間隔 0",
+            "[新規] 予定 12 開始 12 壊れた行 0",
+            "[新規] 実開始の遅れ 中央値 2.5秒 最大 5.0秒",
+            "[新規] 所要時間（全試行） 中央値 25.0秒 最大 45.0秒",
+            "[新規] 終了値 {0: 12}",
+            "[新規] 飛ばし overrun 0 delayed 0",
+            "[新規] 対応しない開始 0 対応しない終了 0 予定の空白 0 逆行 0",
+        ):
+            self.assertIn(line + "\n", done.stdout)
+        self.assertNotIn("満たない", done.stdout)
+
+
+class Guide(unittest.TestCase):
+    def test_evaluation_sample_matches_documented_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for nth, name in enumerate(("schedule", "stage1")):
+                body = block("docs/evaluation.md", "<<'JSONL'\n", "\nJSONL\n", nth)
+                (folder / f"{name}.sample.jsonl").write_text(body + "\n", encoding="utf-8")
+            stage1 = folder / "stage1.sample.jsonl"
+            done = evaluate(stage1, folder / "schedule.sample.jsonl")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            expected = block("docs/evaluation.md", "出力：\n\n```text\n", "```\n")
+            self.assertEqual(done.stdout, expected)
+            old = evaluate(stage1)
+            self.assertEqual(old.returncode, 0, old.stderr)
+            common = [line for line in expected.splitlines(True) if line.startswith("[共通]")]
+            self.assertEqual(old.stdout, "".join(common) + "[新規] schedule.jsonl がない（旧版）\n")
+            ranged = evaluate(stage1, env=dict(os.environ, FROM_MS="600000", TO_MS="1300000"))
+            self.assertIn("[共通] 判断のある巡回 2 壊れた行 1\n", ranged.stdout)
+            stage1.write_text(block("docs/evaluation.md", "<<'JSONL'\n", "\nJSONL\n", 1)
+                              .splitlines()[-2] + "\n", encoding="utf-8")
+            self.assertIn("[共通] 窓の見逃し 評価不能\n", evaluate(stage1).stdout)
+
+    def test_readme_migration_carries_individual_arguments(self):
+        script = block("README.md", "<<'ARGS'\n", "\nARGS\n")
+        base = ["/usr/bin/python3", "-IB", "/repo/keeper.py", "--config", "/home/config.json"]
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = Path(tmp, "old.plist"), Path(tmp, "new.plist")
+
+            def carry(previous):
+                old.write_bytes(plistlib.dumps(dict(ProgramArguments=previous, StartInterval=300)))
+                new.write_bytes(plistlib.dumps(dict(
+                    ProgramArguments=[*base, "--daemon"], KeepAlive=True)))
+                done = RUN([sys.executable, "-I", "-", str(old), str(new)], input=script,
+                           capture_output=True, text=True)
+                return done.returncode, plistlib.loads(new.read_bytes())
+
+            extra = ["--state-dir", "/state", "--claude-dir", "/claude"]
+            code, job = carry([*base, *extra])
+            self.assertEqual(code, 0)
+            self.assertEqual(job, dict(ProgramArguments=[*base, "--daemon", *extra], KeepAlive=True))
+            self.assertEqual(carry(base)[1]["ProgramArguments"], [*base, "--daemon"])
+            for previous in ([*base, "--daemon"], [*base[:4], "/other.json"], base[:4]):
+                code, job = carry(previous)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(job["ProgramArguments"], [*base, "--daemon"])
