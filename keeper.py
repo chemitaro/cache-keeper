@@ -3,13 +3,17 @@
 import argparse
 import fcntl
 import json
+import math
 import os
+import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -33,6 +37,7 @@ class Chat:
     compacted: bool | None = None
     paused: bool = False
     work: float | None = None
+    latest: tuple | None = None
 
 
 class Decision(NamedTuple):
@@ -124,6 +129,7 @@ def history(log, db, sid, epoch, now, chat):
         if not isinstance(completed, (float, int)) or completed <= 0:
             return
         if index == 0:
+            chat.latest = (turn, completed)
             chat.completed = (now - completed) / MINUTE
         if completed > now:
             return
@@ -187,7 +193,216 @@ def compact_hint(cli, sid):
         return None
 
 
-def tick(root, state, config, cli, clock):
+class PrefixStart(NamedTuple):
+    ns: int
+    cwd: str
+
+
+def timestamp_ns(value):
+    if not isinstance(value, str):
+        raise ValueError
+    stamp = datetime.fromisoformat(
+        value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value
+    )
+    if stamp.tzinfo is None:
+        raise ValueError
+    delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    fraction = re.search(r"[.,]([0-9]+)", value)
+    ns = int(fraction[1][:9].ljust(9, "0")) if fraction else 0
+    return (delta.days * 86400 + delta.seconds) * 10**9 + ns
+
+
+PREFIX_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    OverflowError,
+    RecursionError,
+)
+CLAUDE_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.I | re.ASCII)
+
+
+def transcript(directory, uid):
+    found = None
+    for project in (directory / "projects").iterdir():
+        if not stat.S_ISDIR(project.lstat().st_mode):
+            continue
+        path = project / (uid + ".jsonl")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            project.lstat()  # distinguish a vanished project from an absent session
+            continue
+        if found or not stat.S_ISREG(info.st_mode):
+            raise ValueError
+        found = path
+    if not found:
+        raise ValueError
+    return found
+
+
+def regular_reader(path, follow=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if not follow:
+        flags |= os.O_NOFOLLOW
+    stream = os.fdopen(os.open(path, flags), encoding="utf-8")
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        stream.close()
+        raise ValueError
+    return stream
+
+
+def fingerprint(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def reject_nonfinite(value):
+    raise ValueError
+
+
+def read_launch(path, uid):
+    stamps = {}
+    cwd = None
+    before = fingerprint(path.lstat())
+    with regular_reader(path) as stream:
+        if fingerprint(os.fstat(stream.fileno())) != before:
+            raise ValueError
+        for line in stream:
+            row = json.loads(line, parse_constant=reject_nonfinite)
+            if not isinstance(row, dict):
+                raise ValueError
+            session = row.get("sessionId")
+            if (
+                not isinstance(session, str)
+                or session.lower() != uid
+                or row.get("isSidechain") is True
+            ):
+                continue
+            kind = row.get("type")
+            if kind == "attachment":
+                attachment = row.get("attachment")
+                if (
+                    not isinstance(attachment, dict)
+                    or attachment.get("type") != "instructions"
+                ):
+                    continue
+                cwd = row.get("cwd")
+            elif kind != "api-request-shape":
+                continue
+            stamps[kind] = row.get("timestamp")
+        if fingerprint(path.lstat()) != before or "attachment" not in stamps:
+            raise ValueError
+    times = [timestamp_ns(stamp) for stamp in stamps.values()]
+    if min(times) <= 0:
+        raise ValueError
+    return PrefixStart(max(times), cwd)
+
+
+def prefix_start(latest, worktree, directory, now):
+    """Return None for legacy turns, a hold reason on error, or the redraw time and cwd."""
+    item = latest[0] if latest else None
+    if not isinstance(item, str) or not item:
+        return "prefix_unknown"
+    if not item.startswith("legacy:claude:"):
+        return None
+    uid, _, suffix = item.removeprefix("legacy:claude:").partition(":")
+    if not CLAUDE_ID.fullmatch(uid) or not suffix:
+        return "prefix_unknown"
+    try:
+        completed = latest[1]
+        if type(completed) not in (int, float) or not math.isfinite(completed):
+            raise ValueError
+        path = transcript(directory, uid.lower())
+        start = read_launch(path, uid.lower())
+        if start.ns > min(completed, now) * 1_000_000:
+            raise ValueError
+        location = Path(start.cwd)
+        if not location.is_absolute() or not stat.S_ISDIR(location.stat().st_mode):
+            raise ValueError
+        if isinstance(worktree, str) and "::" in worktree:
+            expected = Path(worktree.partition("::")[2])
+            if expected.is_absolute() and not location.samefile(expected):
+                raise ValueError
+        return start
+    except PREFIX_ERRORS:
+        return "prefix_unknown"
+
+
+def mapping(data):
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
+def has_mcp(path, cwd):
+    with regular_reader(path, follow=True) as stream:
+        data = mapping(json.load(stream, parse_constant=reject_nonfinite))
+    projects = mapping(data.get("projects", {}))
+    local = mapping(projects.get(cwd, {}))
+    global_servers = mapping(data.get("mcpServers", {}))
+    local_servers = mapping(local.get("mcpServers", {}))
+    return bool(global_servers or local_servers)
+
+
+class PrefixScan:
+    def __init__(self, start):
+        self.start = start
+        self.changed = False
+        self.unknown = False
+
+    def inspect(self, path, directory=False, required=False, mcp=False):
+        try:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if required:
+                    self.unknown = True
+                return False
+            link = stat.S_ISLNK(info.st_mode)
+            target = path.stat() if link else info
+            valid = stat.S_ISDIR if directory else stat.S_ISREG
+            if not valid(target.st_mode):
+                raise ValueError
+            if mcp and not has_mcp(path, self.start.cwd):
+                return True
+            if link and info.st_mtime_ns > self.start.ns:
+                self.changed = True
+            if not directory and target.st_mtime_ns > self.start.ns:
+                self.changed = True
+            return True
+        except PREFIX_ERRORS:
+            self.unknown = True
+            return False
+
+
+def prefix_changes(start, directory, user):
+    if not isinstance(start, PrefixStart):
+        return start
+    scan = PrefixScan(start)
+    cwd = Path(start.cwd)
+    scan.inspect(user, mcp=True)
+    for base in (directory, cwd / ".claude"):
+        if scan.inspect(base, directory=True):
+            for name in ("settings.json", "settings.local.json"):
+                scan.inspect(base / name)
+            scan.inspect(base, directory=True, required=True)
+    scan.inspect(cwd / ".mcp.json")
+    scan.inspect(cwd, directory=True, required=True)
+    if scan.changed:
+        return "prefix_changed"
+    if scan.unknown:
+        return "prefix_unknown"
+    return None
+
+
+def check_prefix(latest, worktree, now, claude_dir, claude_json):
+    directory = claude_dir or Path.home() / ".claude"
+    user = claude_json or Path.home() / ".claude.json"
+    return prefix_changes(prefix_start(latest, worktree, directory, now), directory, user)
+
+
+def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None):
     tick_ms = clock()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if (
@@ -316,6 +531,13 @@ def tick(root, state, config, cli, clock):
             if warning == "unavailable":
                 safety = "worker_unknown"
             check = {}
+            if effective == "wake" and safety == "ok" and a["agent"] == "claude":
+                hold = check_prefix(
+                    chat.latest, a.get("worktreeId"), now, claude_dir, claude_json
+                )
+                if hold:
+                    choice = Decision("none", hold)
+                    effective = "none"
             if (
                 effective == "wake"
                 and safety == "ok"
@@ -328,12 +550,28 @@ def tick(root, state, config, cli, clock):
                     result = "limit"
                 else:
                     try:
-                        result = send(log, db, cli, a, epoch, config, clock, check)
+                        result = send(
+                            log,
+                            db,
+                            cli,
+                            a,
+                            epoch,
+                            config,
+                            clock,
+                            check,
+                            chat.latest,
+                            claude_dir,
+                            claude_json,
+                        )
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                         result = "unknown"
                     if result in ("unknown", "pending", "unmatched", "race", "failed"):
                         exit_code = 2
-                    if result not in ("changed", "duplicate", "expired", "unsafe_c"):
+                    if result in ("prefix_changed", "prefix_unknown"):
+                        choice = Decision("none", result)
+                        effective = "none"
+                        result = "observe"
+                    elif result not in ("changed", "duplicate", "expired", "unsafe_c"):
                         budget -= 1
             with log:
                 log.execute(
@@ -556,7 +794,20 @@ def settle(log, db, cli, sid, epoch, updated, request, op, delivery):
     return result
 
 
-def send(log, db, cli, a, epoch, config, clock, check):
+def send(
+    log,
+    db,
+    cli,
+    a,
+    epoch,
+    config,
+    clock,
+    check,
+    previous=None,
+    claude_dir=None,
+    claude_json=None,
+):
+    worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
     fresh = cli("agent", "list")
     matches = [v for v in fresh["agents"] if v.get("orcaSessionId") == sid]
@@ -567,6 +818,7 @@ def send(log, db, cli, a, epoch, config, clock, check):
         fresh["truncated"]
         or len(matches) != 1
         or generation != (epoch,)
+        or matches[0].get("worktreeId") != worktree
         or any(
             matches[0][field] != a[field]
             for field in ("kind", "agent", "updatedAt", "state")
@@ -577,6 +829,12 @@ def send(log, db, cli, a, epoch, config, clock, check):
     key = (sid, epoch, a["updatedAt"])
     start = config.get("start", 53)
     latest = turns(db, sid, epoch).fetchone()
+    if previous is not None and (not latest or latest[:2] != previous):
+        return "changed"
+    if a["agent"] == "claude":
+        hold = check_prefix(latest, worktree, clock(), claude_dir, claude_json)
+        if hold:
+            return hold
     now = clock()
     completed = latest[1] if latest else None
     check["send_ms"] = now
@@ -705,6 +963,13 @@ def orca(*args, command=DEFAULT_CLI):
     return data["result"]
 
 
+def absolute_path(value):
+    path = Path(value)
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError("absolute path required")
+    return path
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
@@ -712,6 +977,8 @@ def main():
     parser.add_argument("--orca-cli", default=DEFAULT_CLI)
     parser.add_argument("--orca-dir", type=Path)
     parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--claude-dir", type=absolute_path)
+    parser.add_argument("--claude-json", type=absolute_path)
     args = parser.parse_args()
     try:
         config = load_config(args.config)
@@ -726,6 +993,8 @@ def main():
             config,
             partial(orca, command=args.orca_cli),
             lambda: time.time_ns() // 1000000,
+            args.claude_dir,
+            args.claude_json,
         )
     except BlockingIOError:
         return 75
