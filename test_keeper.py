@@ -1120,3 +1120,87 @@ class Main(TickFixture):
             self.invoke("--orca-cli", missing, executable=str(missing), missing=True), 1
         )
         self.assertEqual(len(self.calls), 1)
+
+
+FOLDER = Path(k.__file__).parent
+
+
+class Distribution(unittest.TestCase):
+    def generator(self):
+        text = (FOLDER / "README.md").read_text(encoding="utf-8")
+        start = text.index("python3 -I - <<'PY'\n") + len("python3 -I - <<'PY'\n")
+        return text[start : text.index("\nPY\n", start) + 1]
+
+    def test_readme_generates_observation_plist(self):
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config = home / ".config/cache-keeper/config.json"
+            env = dict(os.environ, HOME=str(home))
+            run = dict(
+                input=self.generator(), cwd=FOLDER, env=env, text=True,
+                capture_output=True,
+            )
+            missing = subprocess.run([sys.executable, "-I", "-"], **run)
+            self.assertNotEqual(missing.returncode, 0)
+            config.parent.mkdir(parents=True)
+            config.write_bytes((FOLDER / "config.example.json").read_bytes())
+            done = subprocess.run([sys.executable, "-I", "-"], **run)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            out = home / ".config/cache-keeper/com.chemitaro.cache-keeper.plist"
+            job = plistlib.loads(out.read_bytes())
+            self.assertEqual(job["Label"], "com.chemitaro.cache-keeper")
+            self.assertEqual(job["StartInterval"], 300)
+            self.assertEqual(
+                job["ProgramArguments"],
+                [
+                    sys.executable,
+                    "-IB",
+                    str(FOLDER.resolve() / "keeper.py"),
+                    "--config",
+                    str(config),
+                ],
+            )
+            self.assertTrue(all(Path(a).is_absolute() for a in job["ProgramArguments"][::2]))
+            self.assertNotIn(b"__", out.read_bytes())
+            self.assertFalse(k.load_config(config)["send"])
+            before = out.read_bytes()
+            again = subprocess.run([sys.executable, "-I", "-"], **run)
+            self.assertNotEqual(again.returncode, 0)
+            self.assertEqual(out.read_bytes(), before)
+
+    def test_readme_covers_operation(self):
+        text = (FOLDER / "README.md").read_text(encoding="utf-8")
+        for needle in (
+            "MIT",
+            "plutil -lint",
+            "launchctl bootstrap",
+            "launchctl bootout",
+            "launchctl print",
+            "--orca-cli",
+            "--orca-dir",
+            "--state-dir",
+            "--config",
+            "owner_log_ready",
+            "verified",
+            "stage1.jsonl",
+            "keeper.sqlite3",
+            "user_version",
+            "python3 -B -m unittest discover -s . -p 'test_*.py'",
+        ):
+            self.assertIn(needle, text)
+        for key in k.load_config(FOLDER / "config.example.json"):
+            self.assertIn(f"`{key}`", text)
+        for code in ("64", "75"):
+            self.assertIn(f"`{code}`", text)
+
+    def test_license_is_mit(self):
+        text = (FOLDER / "LICENSE").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("MIT License\n\nCopyright (c) 2026 chemitaro\n"))
+        for phrase in (
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            "The above copyright notice and this permission notice shall be included in all",
+            'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND',
+        ):
+            self.assertIn(phrase, text)
