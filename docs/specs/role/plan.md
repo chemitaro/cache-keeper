@@ -2,7 +2,7 @@
 
 ## 基点と方式
 
-作成時の親は週次費用を含む 87369fd3652d6dc7cbcc5cbac551937b098295d3。関門の暫定基点は B1 の先頭 0ea4d50dfdeabc8c6eac138dacabb7875b16b55a。main への載せ替え後は実際の基点へ更新して再固定し、週次費用の変更を今回の差分に含めない。方式は sdd。既存の一覧、委任、本人入力時刻を読み直すだけで、未提供の原子的な受付は前提にしない。
+基点は週次費用を含む main `6670b98de8d939d570216d2d2295286d173f7cb4`（作成時の親 87369fd と同じ tree）。週次費用の変更は今回の差分に含まない。方式は sdd。既存の一覧、委任、本人入力時刻を読み直すだけで、未提供の原子的な受付は前提にしない。
 
 ## 実装step
 
@@ -23,7 +23,7 @@ K、P、S、C、W は順に `python3 -B -m unittest test_keeper`、`python3 -B -
 ## 関門
 
 - 途中のコードレビューはなし。最終品質ゲートは上記更新済み基点から S3 完了候補までの全差分を対象に3文書を固定する。functional-correctness、requirements-closure に test-adequacy と security-baseline を加える。仕様・最終の両審査で割り込み、費用、送信対象の拡大がないこと、例外の優先順、再確認後の競合を点検する。
-- test_commands は順に `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 0ea4d50dfdeabc8c6eac138dacabb7875b16b55a HEAD`。載せ替え時に後者の基点も更新し同一候補で両方 exit 0 を要する。
+- test_commands は順に `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 6670b98de8d939d570216d2d2295286d173f7cb4 HEAD`。同一候補で両方 exit 0 を要する。
 - record_paths は `docs/specs/role/report.md` のみ。最終合格まで `.workbench/review-records/role/report.md` に蓄積し、仕様合格コミット、記録のパスと SHA-256 を引き継ぐ。最終合格後に記録だけをコミットする。
 - second_opinion は none。merge は owner。
 
