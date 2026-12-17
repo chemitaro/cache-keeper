@@ -270,7 +270,10 @@ def reject_nonfinite(value):
 
 def read_launch(path, uid):
     stamps = {}
-    request = response = None
+    request = response = usage = None
+    latest_ns = responses = 0
+    valid_series = True
+    increasing = False
     cwd = None
     before = fingerprint(path.lstat())
     with regular_reader(path) as stream:
@@ -287,12 +290,22 @@ def read_launch(path, uid):
                 or row.get("isSidechain") is True
             ):
                 continue
+            if row.get("isSidechain", False) is not False:
+                valid_series = False
             kind = row.get("type")
             if kind == "api-request":
                 request = row.get("timestamp")
-                response = None
+                response = usage = None
+                responses = 0
+                try:
+                    ns = timestamp_ns(request)
+                    increasing = ns > latest_ns
+                    latest_ns = max(latest_ns, ns)
+                except PREFIX_ERRORS:
+                    valid_series = False
                 continue
             if kind == "assistant":
+                responses += 1
                 message = row.get("message")
                 usage = message.get("usage") if isinstance(message, dict) else None
                 response = row.get("timestamp") if isinstance(usage, dict) and usage else None
@@ -317,25 +330,27 @@ def read_launch(path, uid):
         api = (timestamp_ns(request), timestamp_ns(response))
     except PREFIX_ERRORS:
         api = (None, None)
-    return PrefixStart(max(times), cwd), api
+    if not valid_series or not increasing or responses != 1:
+        usage = None
+    return PrefixStart(max(times), cwd), api, usage
 
 
 def launch_evidence(latest, worktree, directory, now):
     """Legacy turns have no API record. A malformed pair is distinct from legacy."""
     item = latest[0] if latest else None
     if not isinstance(item, str) or not item:
-        return "prefix_unknown", None
+        return "prefix_unknown", None, None
     if not item.startswith("legacy:claude:"):
-        return None, None
+        return None, None, None
     uid, _, suffix = item.removeprefix("legacy:claude:").partition(":")
     if not CLAUDE_ID.fullmatch(uid) or not suffix:
-        return "prefix_unknown", None
+        return "prefix_unknown", None, None
     try:
         completed = latest[1]
         if type(completed) not in (int, float) or not math.isfinite(completed):
             raise ValueError
         path = transcript(directory, uid.lower())
-        start, api = read_launch(path, uid.lower())
+        start, api, usage = read_launch(path, uid.lower())
         if start.ns > min(completed, now) * 1_000_000:
             raise ValueError
         location = Path(start.cwd)
@@ -345,9 +360,9 @@ def launch_evidence(latest, worktree, directory, now):
             expected = Path(worktree.partition("::")[2])
             if expected.is_absolute() and not location.samefile(expected):
                 raise ValueError
-        return start, api
+        return start, api, usage
     except PREFIX_ERRORS:
-        return "prefix_unknown", None
+        return "prefix_unknown", None, None
 
 
 def prefix_start(latest, worktree, directory, now):
@@ -475,7 +490,7 @@ def observe_setting(old, content, mtime, linked, start, now):
     return Setting(content, mtime, changed, linked, blocked)
 
 
-def prefix_changes(start, directory, user, entries=None, now=None):
+def prefix_changes(start, directory, user, entries=None, now=None, reread_ns=0):
     if not isinstance(start, PrefixStart):
         return start
     scan = PrefixScan(start)
@@ -528,7 +543,7 @@ def prefix_changes(start, directory, user, entries=None, now=None):
                 ):
                     raise ValueError
             entries[slot] = new
-            if new.blocked or (not new.linked and new.changed > start.ns):
+            if new.blocked or (not new.linked and new.changed > max(start.ns, reread_ns - 1)):
                 scan.changed = True
         except PREFIX_ERRORS:
             scan.unknown = True
@@ -539,15 +554,49 @@ def prefix_changes(start, directory, user, entries=None, now=None):
     return None
 
 
-def check_prefix(latest, worktree, now, claude_dir, claude_json, settings_history=None, scope=None):
+def sufficient_read(usage):
+    if not isinstance(usage, dict):
+        return False
+    counts = (usage.get("cache_read_input_tokens"), usage.get("cache_creation_input_tokens"),
+              usage.get("input_tokens"))
+    if not all(type(x) is int and x >= 0 for x in counts):
+        return False
+    read, write, tokens = counts
+    return read > 0 and read >= 9 * (write + tokens)
+
+
+class PrefixProof(NamedTuple):
+    start: PrefixStart
+    contents: tuple
+    reread: tuple | None
+
+
+def check_prefix(latest, worktree, now, claude_dir, claude_json,
+                 settings_history=None, scope=None, previous=None):
     directory = claude_dir or Path.home() / ".claude"
     user = claude_json or Path.home() / ".claude.json"
-    start, api = launch_evidence(latest, worktree, directory, now)
+    start, api, usage = launch_evidence(latest, worktree, directory, now)
     entries = None
+    reread_ns = 0
     if settings_history is not None and isinstance(start, PrefixStart):
         uid = latest[0].split(":")[2].lower()
         entries = settings_history.entry(digest([scope, str(directory), str(user), uid, start]))
-    return prefix_changes(start, directory, user, entries, now), api
+        if sufficient_read(usage) and not api_hold(api, latest[1], now, None, {}):
+            reread_ns = api[0]
+    hold = prefix_changes(start, directory, user, entries, now, reread_ns)
+    if hold or entries is None:
+        return hold, api, None
+    contents = tuple((item.linked, item.content) for item in entries)
+    reread = None
+    if any(not item.linked and item.changed > start.ns for item in entries):
+        reread = (api, digest(usage))
+    proof = PrefixProof(start, contents, reread)
+    if previous is not None:
+        if previous.start != start or previous.contents != contents:
+            return "prefix_changed", api, None
+        if previous.reread != reread:
+            return "prefix_unknown", api, None
+    return None, api, proof
 
 
 def api_hold(api, completed, now, updated, config):
@@ -730,7 +779,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
             check = {}
             sending = False
             if effective == "wake" and safety == "ok" and a["agent"] == "claude":
-                hold, api = check_prefix(
+                hold, api, proof = check_prefix(
                     chat.latest, a.get("worktreeId"), now, claude_dir, claude_json,
                     settings_history, (str(root), sid, epoch),
                 )
@@ -764,7 +813,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                             chat.latest,
                             claude_dir,
                             claude_json,
-                            api, settings_history, (str(root), sid, epoch),
+                            api, settings_history, (str(root), sid, epoch), proof,
                         )
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                         result = "unknown"
@@ -1012,6 +1061,7 @@ def send(
     previous_api=None,
     settings_history=None,
     scope=None,
+    previous_proof=None,
 ):
     worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
@@ -1039,7 +1089,10 @@ def send(
     if previous is not None and (not latest or latest[:2] != previous):
         return "changed"
     if a["agent"] == "claude":
-        hold, api = check_prefix(latest, worktree, clock(), claude_dir, claude_json, settings_history, scope)
+        hold, api, _ = check_prefix(
+            latest, worktree, clock(), claude_dir, claude_json,
+            settings_history, scope, previous_proof,
+        )
         if hold:
             return hold
     now = clock()
