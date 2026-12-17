@@ -13,7 +13,8 @@ import stat
 import subprocess
 import sys
 import time
-from collections import OrderedDict
+from bisect import bisect_right
+from collections import Counter, defaultdict, OrderedDict
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -1414,6 +1415,392 @@ def daemon(args, state):
         finally:
             signal.signal(signal.SIGTERM, previous)
     return 0
+
+
+COST_PRICES = {
+    "claude-opus-5-5": (400, 500, 800, 20, 2000),
+    "claude-sonnet-5-5": (200, 250, 400, 10, 1000),
+    "claude-sonnet-4-6": (300, 375, 600, 30, 1500),
+    **{"claude-opus-" + v: (500, 625, 1000, 50, 2500) for v in ("5", "4-8", "4-7", "4-6")},
+}
+
+
+class CostRequest(NamedTuple):
+    ns: int
+    model: str
+    tokens: tuple
+
+    @property
+    def price(self):
+        return sum(n * rate for n, rate in zip(self.tokens, COST_PRICES[self.model]))
+
+
+def cost_request(ns, message):
+    usage = message["usage"]
+    total = usage["cache_creation_input_tokens"]
+    creation = usage.get("cache_creation", dict(ephemeral_5m_input_tokens=0,
+                                                ephemeral_1h_input_tokens=0))
+    request = CostRequest(ns, message["model"], (
+        usage["input_tokens"], creation["ephemeral_5m_input_tokens"],
+        creation["ephemeral_1h_input_tokens"], usage["cache_read_input_tokens"],
+        usage["output_tokens"],
+    ))
+
+    if (any(type(n) is not int or n < 0 for n in (*request.tokens, total))
+            or sum(request.tokens[1:3]) != total or request.model not in COST_PRICES):
+        raise ValueError
+    return request
+
+
+HOUR_NS = 3600 * 10**9
+
+
+def benefit(chain):
+    first, last = chain[0], chain[-1]
+    if last.ns - first.ns < HOUR_NS:
+        return 0, 0
+    count = sum(first.tokens[1:4])
+    for prev, current in zip(chain, chain[1:]):
+        if current.model != first.model or not 0 < current.ns - prev.ns < HOUR_NS:
+            return 0, 0
+        count = min(count, current.tokens[3])
+    rates = COST_PRICES[last.model]
+    return count, count * (rates[0] - rates[3])
+
+
+WEEK = 7 * DAY_MS
+NS = 10**6
+
+
+def cost_journal(db, keys):
+    groups = {key: ([], [], []) for key in keys}
+    for i, query in enumerate((
+        "select session_id,epoch,item_id,kind,message_role,root,hidden,turn_completed_at,"
+        "payload_json,sequence from journal_items order by sequence",
+        "select session_id,epoch,message_id,item_id,submitted_at,queued from journal_submission_attempts",
+        "select session_id,epoch,message_id,payload_json from journal_send_receipts",
+    )):
+        for sid, epoch, *row in db.execute(query):
+            if (sid, epoch) in groups:
+                groups[sid, epoch][i].append(row)
+    return groups
+
+
+def cost_uid(tid):
+    prefix, _, suffix = tid.removeprefix("legacy:claude:").partition(":")
+    if not suffix or not tid.startswith("legacy:claude:") or not CLAUDE_ID.fullmatch(prefix):
+        raise ValueError
+    return prefix.lower()
+
+
+def finite_number(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError
+    return number
+
+
+def cost_events(path, uid):
+    events = []
+    before = fingerprint(path.lstat())
+    with regular_reader(path) as stream:
+        if fingerprint(os.fstat(stream.fileno())) != before:
+            raise ValueError
+        for line in stream:
+            row = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_nonfinite,
+                             parse_float=finite_number)
+            kind = row.get("type")
+            if row.get("isSidechain") is True or kind not in ("user", "api-request", "assistant"):
+                continue
+            if kind == "user" and row.get("sourceToolAssistantUUID"):
+                continue
+            if row.get("isSidechain", False) is not False or row["sessionId"].lower() != uid:
+                raise ValueError
+            msg = row.get("message")
+            if kind == "assistant" and isinstance(msg, dict):
+                msg = {key: msg.get(key) for key in ("id", "model", "usage")}
+            else:
+                msg = None
+            events.append((timestamp_ns(row["timestamp"]), kind, msg))
+        if fingerprint(path.lstat()) != before:
+            raise ValueError
+    return events
+
+
+def interval_requests(events, seen):
+    if not events or events[0][1] != "user":
+        raise ValueError
+    requests = []
+    start = mid = None
+    last = events[0][0]
+    for ns, kind, msg in events[1:]:
+        if ns < last or kind == "user":
+            raise ValueError
+        if kind == "api-request":
+            if start is not None and (mid is None or ns <= last):
+                raise ValueError
+            start, mid = ns, None
+        else:
+            if start is None or not isinstance(msg["id"], str) or not msg["id"]:
+                raise ValueError
+            request = cost_request(start, msg)
+            if mid is None:
+                mid = msg["id"]
+                if mid in seen:
+                    raise ValueError
+                seen.add(mid)
+                requests.append(request)
+            elif mid != msg["id"] or requests[-1] != request:
+                raise ValueError
+        last = ns
+    if mid is None:
+        raise Incomplete
+    return requests
+
+
+class Incomplete(Exception):
+    pass
+
+
+def in_week(a, end):
+    return a["cost_ms"] is not None and end - WEEK <= a["cost_ms"] < end
+
+
+def cost_paths(directory, uids):
+    paths = {}
+    for project in (directory / "projects").iterdir():
+        if stat.S_ISDIR(project.lstat().st_mode):
+            for path in project.iterdir():
+                if path.suffix == ".jsonl" and path.stem in uids:
+                    if path.stem in paths or not stat.S_ISREG(path.lstat().st_mode):
+                        paths[path.stem] = None
+                    else:
+                        paths[path.stem] = path
+    return paths
+
+
+def measure_cost(attempts, db, directory, end, now):
+    groups = defaultdict(list)
+    for a in attempts:
+        if a["cost_ms"] is None or a["cost_ms"] <= now:
+            groups[a["session_id"], a["epoch"]].append(a)
+    with db:
+        db.execute("begin")
+        version = db.execute("pragma data_version").fetchone()
+        journal = cost_journal(db, groups)
+    uids = {}
+    for key, rows in groups.items():
+        for a in rows:
+            if in_week(a, end):
+                try:
+                    uids[key] = cost_uid(a["cost_anchor"])
+                except (AttributeError, ValueError):
+                    pass
+                break
+    owners = Counter(uids.values())
+    try:
+        paths = cost_paths(directory, owners) if owners else {}
+    except OSError:
+        paths = {}
+    result = dict(wake=0, saved=0, chains=0, undelivered=0, measured=0,
+                  waiting=False, reasons=Counter(), unknown=0, tokens={}, saved_tokens=0, crossing=0)
+    for key, rows in groups.items():
+        count = sum(in_week(a, end) for a in rows)
+        if not count:
+            continue
+        try:
+            if any(a["result"] in ("pending", "unknown") for a in rows):
+                raise Incomplete
+            uid = uids[key]
+            if owners[uid] != 1 or paths[uid] is None:
+                raise ValueError
+            partial = dict(result, tokens={}, measured=0, undelivered=0)
+            measure_group(rows, journal[key], paths[uid], end, now, partial)
+            for model, counts in partial["tokens"].items():
+                totals = result["tokens"].setdefault(model, [0]*5)
+                for j, n in enumerate(counts):
+                    totals[j] += n
+            for field in ("measured", "undelivered"):
+                result[field] += partial[field]
+            for field in ("chains", "wake", "saved", "saved_tokens", "crossing"):
+                result[field] = partial[field]
+        except (Incomplete, OSError, KeyError, json.JSONDecodeError):
+            result["waiting"] |= now < end + DAY_MS
+            result["reasons"]["incomplete"] += count
+        except PREFIX_ERRORS + (AttributeError,):
+            result["reasons"]["invalid"] += count
+        else:
+            continue
+        result["unknown"] += count
+    if db.execute("pragma data_version").fetchone() != version:
+        with db:
+            db.execute("begin")
+            if journal != cost_journal(db, groups):
+                raise BlockingIOError
+    if result["unknown"]:
+        for field in ("wake", "saved", "chains", "tokens", "saved_tokens", "crossing"):
+            result[field] = None
+    return result
+
+
+def deliveries(items, submissions, receipts, rows, now):
+    users, turns, references, operations, aliases = (defaultdict(list) for _ in range(5))
+    timeline, marks = [], []
+    for item, kind, role, root, hidden, completed, payload, seq in items:
+        body = json.loads(payload, object_pairs_hook=unique_object).get("body", {})
+        if kind == "message" and role == "user" and root:
+            users[item].append((seq, hidden, body))
+        elif kind == "status" and root and not hidden and body.get("compaction") is not None:
+            marks.append(seq)
+        elif kind == "turn":
+            ref = body.get("userItemId")
+            references[ref].append(item)
+            if root:
+                turns[item].append(len(timeline))
+                timeline.append((item, completed, ref, seq, hidden))
+    for op, item, submitted, queued in submissions:
+        operations[op].append((item, submitted, queued))
+    for op, payload in receipts:
+        alias = json.loads(payload, object_pairs_hook=unique_object).get("providerItemId")
+        if alias:
+            aliases[op].append(alias)
+    original_users = {item: tuple(entries) for item, entries in users.items()}
+    for op, entries in operations.items():
+        if len(aliases[op]) > 1:
+            raise ValueError
+        for item, _, _ in entries:
+            for alias in aliases[op]:
+                if alias != item:
+                    users[alias].extend(original_users.get(item, ()))
+    wakes, absent, ignored = {}, [], set()
+    for a in rows:
+        if a["cost_ms"] is None:
+            if a["result"] in ("pending", "unknown"):
+                raise Incomplete
+            continue
+        op = a["op"]
+        if not operations[op] or not turns[a["cost_anchor"]] or a["cost_done_ms"] is None:
+            raise Incomplete
+        (item, submitted, queued), = operations[op]
+        if not users[item]:
+            raise Incomplete
+        (seq, hidden, body), = users[item]
+        if (not op or hidden or body.get("typedBy") is not None or body.get("from") is not None
+                or queued not in (0, 1) or len(aliases[op]) > 1
+                or not 0 < a["cost_ms"] <= submitted <= a["cost_done_ms"] <= now):
+            raise ValueError
+        anchor, = turns[a["cost_anchor"]]
+        matches = [t for ref in {item, *aliases[op]} for t in references[ref]]
+        if a["result"] == "sent":
+            if not matches:
+                raise Incomplete
+            if queued or a["delivery"] != "admitted_submitted" or matches != [a["turn_id"]]:
+                raise ValueError
+        elif a["result"] not in ("failed", "race"):
+            raise ValueError
+        if not matches:
+            if queued:
+                raise Incomplete
+            if item in ignored:
+                raise ValueError
+            ignored.add(item)
+            absent.append((anchor, a))
+            continue
+        tid, = matches
+        index, = turns[tid]
+        if (index != anchor + 1 or tid in wakes or timeline[anchor][1] > a["cost_ms"]
+                or seq <= timeline[anchor][3]):
+            raise ValueError
+        wakes[tid] = (a, submitted)
+    inputs = sorted(seq for item, entries in original_users.items() if item not in ignored
+                    for seq, _, _ in entries)
+    return timeline, users, inputs, wakes, absent, marks
+
+
+def measure_group(rows, journal, path, end, now, result):
+    timeline, users, inputs, wakes, absent, marks = deliveries(*journal, rows, now)
+    uid = cost_uid(next(a["cost_anchor"] for a in rows if in_week(a, end)))
+    events = cost_events(path, uid)
+    seen = set()
+    pos = 0
+    chain = []
+    stops = {}
+    owner = None
+    targets = {a["cost_anchor"] for a in rows if in_week(a, end)}
+    targets.update(t for t, (a, _) in wakes.items() if in_week(a, end))
+    first = next(i for i, t in enumerate(timeline) if t[0] in targets)
+    while first and timeline[first][0] in wakes:
+        first -= 1
+    last = max(i for i, t in enumerate(timeline) if t[0] in targets)
+    previous = timeline[first-1][1] if first else 0
+    while pos < len(events) and events[pos][0] <= previous * NS:
+        pos += 1
+    for i in range(first, len(timeline)):
+        tid, completed, ref, seq, hidden = timeline[i]
+        if i > last and not absent:
+            if not owner or (pos < len(events) and events[pos][0] >= chain[-1].ns + HOUR_NS):
+                break
+        if completed is None or completed > now or not users[ref]:
+            raise Incomplete
+        (user_seq, user_hidden, body), = users[ref]
+        before = timeline[i-1][3] if i else -1
+        if inputs[bisect_right(inputs, before):bisect_right(inputs, seq)] != [user_seq]:
+            raise ValueError
+        if (hidden or user_hidden or user_seq >= seq or cost_uid(tid) != uid
+                or not previous < completed <= now):
+            raise ValueError
+        stop = pos
+        while stop < len(events) and events[stop][0] <= completed * NS:
+            stop += 1
+        if stop == pos:
+            raise Incomplete
+        requests = interval_requests(events[pos:stop], seen)
+        stops[i] = stop
+        compact = (body.get("command") or {}).get("name") == "compact"
+        if compact or (i and bisect_right(marks, seq) != bisect_right(marks, timeline[i-1][3])):
+            chain = []
+        if tid in wakes:
+            a, submitted = wakes[tid]
+            if events[pos][0] < submitted * NS or compact:
+                raise ValueError
+            current = in_week(a, end)
+            if current:
+                if not owner:
+                    result["chains"] += 1
+                result["measured"] += 1
+                for q in requests:
+                    result["wake"] += q.price
+                    totals = result["tokens"].setdefault(q.model, [0]*5)
+                    for j, n in enumerate(q.tokens):
+                        totals[j] += n
+            if owner and not current:
+                result["crossing"] += 1
+            owner = current
+            chain.extend(requests)
+        else:
+            if owner:
+                if requests[0].ns >= end * NS:
+                    result["crossing"] += 1
+                if chain:
+                    count, saved = benefit(chain + requests[:1])
+                    result["saved_tokens"] += count
+                    result["saved"] += saved
+            owner = False
+            chain = [] if compact else requests[-1:]
+        pos, previous = stop, completed
+    for anchor, a in absent:
+        if not in_week(a, end):
+            continue
+        stop = stops[anchor]
+        if stop < len(events) and events[stop][0] <= a["cost_done_ms"] * NS:
+            raise ValueError
+        result["undelivered"] += 1
+    if absent and (pos < len(events) or inputs[-1] > timeline[-1][3]):
+        raise Incomplete
+    if owner:
+        expiry = chain[-1].ns + HOUR_NS
+        if now * NS < expiry or (pos < len(events) and events[pos][0] < expiry):
+            raise Incomplete
 
 
 def main():
