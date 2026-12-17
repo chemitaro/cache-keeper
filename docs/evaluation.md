@@ -22,40 +22,48 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 | `provider` | 提供元（`claude`、`codex`、`antigravity`） |
 | `role` | 役割。`home`（bot の Home）、`waiting`（稼働中の直属 worker を待つ統括）、`finished`（最新の依頼が completed/failed の worker）、`open`（依頼中の worker）、`former`（元統括）、`bot`（bot の別室）、`chat`（その他） |
 | `a`、`b`、`c` | 実作業、更新、最新の完了 turn からの分。`c` は起こしの応答やまとめも含む。未来の時刻なら負 |
+| `window_clock` | 窓の判断に使った時計。Claude は `completed`（最新の完了 turn）、Codex と Antigravity は `updated`（更新）。この項目のない行は窓の時計を更新に限っていた旧版の行 |
+| `window_ms` | `window_clock` の起点の時刻。Claude は最新の完了 turn の時刻、ほかは `updated_ms`。分からなければ `null` |
+| `window_in_range` | 更新時刻が有効で、採用した時計の経過が設定の窓（`start` 以上 `end` 未満）の中か。分からなければ `false`。状態や送信の可否とは独立 |
 | `compacted` | 最後の圧縮の印が最後の実作業より新しい（まとめ後未使用）か。不明は `null` |
 | `mark_ms` | 最後の圧縮の印の時刻 |
 | `hint` | 観測時に `agent read --limit 1` の末尾が利用者の `/compact` か。判断には使わない。`done` で停止中でない会話を、`send` が true でないときだけ調べる |
 | `streak` | 連続した照合済みの起こし応答の数。観測だけでは増えない。実作業でリセット |
 | `warning` | 26回目以降の窓での worker の再確認の結果。`live_worker`、`no_live_worker`、`unavailable`、未実施は `null` |
-| `action`、`reason` | 元の判断（`wake`、`sleep`、`none`、`miss`、`cold`）と理由（`home`、`workers`、`compacted`、`early`、`outside_window`、`not_done`、`bot_inactive`、`receipt_unknown`、`prefix_changed`、`prefix_unknown` など）。`prefix_changed` はキャッシュの先頭に関わる設定（Claude Code の設定ファイルと MCP の設定）が、記録に残る最後の描き直し（指示の読み込みかリクエストの形の記録の新しい方）より後に更新された、`prefix_unknown` はそれを確かめられなかったため送らなかった行で、`action` は `none`、元の判断の理由は残らない |
-| `control` | 適用した制御（`excluded`、`coord_pulse`、`always`）。なしは `null`。`prefix_changed`・`prefix_unknown` の行でも適用した制御のまま |
+| `action`、`reason` | 元の判断（`wake`、`sleep`、`none`、`miss`、`cold`）と理由（`home`、`workers`、`compacted`、`early`、`outside_window`、`not_done`、`bot_inactive`、`time_unknown`、`receipt_unknown`、`prefix_changed`、`prefix_unknown`、`api_unknown`、`api_expired` など）。`early`・`outside_window` は `window_clock` の時計で決まる。`prefix_changed` はキャッシュの先頭に関わる設定（Claude Code の設定ファイルと MCP の設定）が、記録に残る最後の描き直し（指示の読み込みかリクエストの形の記録の新しい方）より後に更新された、`prefix_unknown` はそれを確かめられなかったため送らなかった行。`api_unknown` は Claude の記録で最後の呼び出しと応答を確かめられなかった、`api_expired` は最後の呼び出しから60分以上たっていたため送らなかった行（README の「Claude の呼び出しの確認」）。どれも `action` は `none`、元の判断の理由は残らない |
+| `control` | 適用した制御（`excluded`、`coord_pulse`、`always`）。なしは `null`。`prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の行でも適用した制御のまま |
 | `effective` | 制御を適用した後の判断 |
-| `in_window` | `b` が設定の窓（`start` 以上 `end` 未満）の中か |
-| `miss` | 同じ更新の前回の判断が `early` で、今回が上端以降のときだけ1度真。初見の古い更新、窓を見た後、既に報告した窓外は `action` が `cold` |
+| `in_window` | `b` が設定の窓（`start` 以上 `end` 未満）の中か。Claude でも更新の時計のままで、旧版の行と比べるために残す |
+| `miss` | 同じ更新（`session_id`・`epoch`・`updated_ms`）の前回の判断が `early` で、今回が上端以降のときだけ1度真。`early` と上端は採用した時計で決まるが、単位は更新のままなので、更新をまたいだ見逃しは数えない（後述の実効窓で数える）。初見の古い更新、窓を見た後、既に報告した窓外は `action` が `cold` |
 | `safety` | 送信前の安全確認。`ok`、`unsafe_c`（`c` が0分以上60分未満でない）、`worker_unknown`（再確認不能） |
 | `result` | 処理結果。観測だけなら `observe`。送信時は `sent`、`pending`、`unknown`、`limit` など |
-| `send_ms`、`send_c` | 送信の直前に `c` を取り直したときだけ付く、その確認時刻と `c`。送信の直前の先頭の検査で止めた行には付かない。実際の送信時刻は台帳の `sends` を見る |
+| `send_ms`、`send_c` | 送信の直前に `c` を取り直したときだけ付く、その確認時刻と `c`。送信の直前の先頭の検査（`prefix_changed`・`prefix_unknown`）で止めた行には付かず、呼び出しの検査（`api_unknown`・`api_expired`）で止めた行には付く。実際の送信時刻は台帳の `sends` を見る |
 
 ## 1週間の集計
 
 最初の `tick_ms` から7日間を切り出して数えます。窓の値は設定の `start`・`end`（既定 53・59）に合わせます。
 
-- **窓の見逃し**：分母は、同じ `session_id`・`epoch`・`updated_ms` で窓の前（`b < start`）と上端以降（`b >= end`）の両方が見えた休みです。途中で更新された休みや、観測の始めか終わりで切れた休みは除きます。分子は、そのうち窓内を1度も見なかった休みです。分母が0なら評価できません。
+- **窓の見逃し**：更新の時計による従来の集計で、旧版と比べるために残します。分母は、同じ `session_id`・`epoch`・`updated_ms` で窓の前（`b < start`）と上端以降（`b >= end`）の両方が見えた休みです。途中で更新された休みや、観測の始めか終わりで切れた休みは除きます。分子は、そのうち窓内を1度も見なかった休みです。分母が0なら評価できません。
+- **実効窓の見逃し**：新版が実際に使った時計による集計です。`window_clock` のある done の行（`bot_inactive` を除く）を、`provider`・`session_id`・`epoch`・`window_clock`・`window_ms` の組ごとにまとめ、`at_ms − window_ms` が設定の窓の前・中・後のどれかを求めます。分母は前と上端以降の両方が見えた組、分子はそのうち窓内を1度も見なかった組です。更新だけが進んでも Claude の組は分かれないので、従来の集計では除かれる、更新をまたいだ見逃しも数えます。窓内の行が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の保留だけだった組は見逃しに数えず、「窓内の保留だけ」として別に数えます。
+  - `window_clock` のない旧版の行は「旧行」、世代・`b`・`window_ms` が欠けた行や、`window_ms` が判断の時刻より後の行は「欠測・不正」として別に数え、補いません。旧行だけ、または分母が0なら評価不能です。
+  - 設定の `start`・`end` が一定で、収集が途中で欠けていない区間で比べます。版の切替や設定の変更をまたぐ区間、記録が欠けた区間（「旧版との比較」の欠落）は改善の根拠に使いません。
 - **手掛かりの見落とし・誤検出**：`compacted` と `hint` が両方とも既知の行だけを使います。見落としは「印ありで手掛かりなし」、分母は印あり。誤検出は「手掛かりありで印なし」、分母は手掛かりあり。
-- **抑止と上書き**：`control` がある行で、`wake` → `none` は抑止、`wake` 以外 → `wake` は上書きです。`reason` が `prefix_changed`・`prefix_unknown` の行は `action` も `none` になるので、制御の抑止・上書きに数えず、次の項目で別に数えます。
-- **先頭の変更による保留**：`reason` が `prefix_changed`・`prefix_unknown` の行の数です。会話ごとに続く期間と、`prefix_unknown` の割合も確かめます。`prefix_unknown` が多ければ参照先（`--claude-dir`、`--claude-json`）や記録の形の変化を疑います。`prefix_changed` は設定の無関係な編集でも起き（過剰な抑止）、描き直しの記録だけで基準が進むと設定の変更を見逃します。抽出した会話の内訳を README の「保留が続くとき」の手順で確かめ、説明できない抑止は別に数えます。
-- **完了時計だけ窓内**：`c` は窓内だが `b` は窓の前という行の数です。
+- **抑止と上書き**：`control` がある行で、`wake` → `none` は抑止、`wake` 以外 → `wake` は上書きです。`reason` が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の行は `action` も `none` になるので、制御の抑止・上書きに数えず、次の項目で別に数えます。
+- **先頭の変更と呼び出しによる保留**：`reason` が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の行の数です。`api_unknown` が続けば、記録の形の変化や、従来の形の会話で更新の時計が窓の外にあることを疑います。会話ごとに続く期間と、`prefix_unknown` の割合も確かめます。`prefix_unknown` が多ければ参照先（`--claude-dir`、`--claude-json`）や記録の形の変化を疑います。`prefix_changed` は設定の無関係な編集でも起き（過剰な抑止）、描き直しの記録だけで基準が進むと設定の変更を見逃します。抽出した会話の内訳を README の「保留が続くとき」の手順で確かめ、説明できない抑止は別に数えます。
+- **完了時計だけ窓内**：`c` は窓内だが `b` は窓の前という行の数です。新版の Claude ではこの行も窓内として判断します。
 - **巡回の欠落**：`tick_ms` の間隔が5分より大きく空いていないかを確かめます。常駐では次の「旧版との比較」のスクリプトで、`schedule.jsonl` の飛ばし、予定の空白、終了のない開始を数えます。
 - `open` で `180 <= a < 480` の窓内の行は、`idle` を長くする案と比べるための材料です。判断は設定の `idle` のままです。
 
-次の例は分子と分母を表示します。場所は第1引数、窓は環境変数 `START`・`END` で変えられます。
+次の例は分子と分母を表示します。場所は第1引数、窓は環境変数 `START`・`END` で変えられます。保留の行数は最後の `Counter` に理由ごとに出ます。
 
 ```sh
 python3 -IB - "${1:-$HOME/.local/state/cache-keeper/stage1.jsonl}" <<'PY'
 import collections, json, os, sys
 start_min = float(os.environ.get("START", 53))
 end_min = float(os.environ.get("END", 59))
+HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired")
 spells = collections.defaultdict(set)
+windows = collections.defaultdict(set)
 counts = collections.Counter()
 first = None
 with open(sys.argv[1], encoding="utf-8") as f:
@@ -75,7 +83,7 @@ with open(sys.argv[1], encoding="utf-8") as f:
             counts["見落とし"] += m and not h
             counts["手掛かりあり"] += h
             counts["誤検出"] += h and not m
-        if r["reason"] in ("prefix_changed", "prefix_unknown"):
+        if r["reason"] in HOLDS:
             counts[r["reason"]] += 1
         elif r["control"]:
             counts[r["action"], r["control"], r["effective"]] += 1
@@ -84,8 +92,29 @@ with open(sys.argv[1], encoding="utf-8") as f:
         if (r["c"] is not None and start_min <= r["c"] < end_min
                 and r["b"] is not None and r["b"] < start_min):
             counts["完了時計だけ窓内"] += 1
+        if "window_clock" not in r:
+            counts["旧行"] += 1
+            continue
+        w = r["window_ms"]
+        if (r["window_clock"] not in ("completed", "updated") or not r["epoch"]
+                or r["b"] is None or type(w) not in (int, float)
+                or not 0 < w <= r["at_ms"]):
+            counts["欠測・不正"] += 1
+            continue
+        age = (r["at_ms"] - w) / 60000
+        key = r["provider"], r["session_id"], r["epoch"], r["window_clock"], w
+        held = r["reason"] in HOLDS
+        windows[key].add("pre" if age < start_min else "post" if age >= end_min
+                         else "held" if held else "in")
 full = [s for s in spells.values() if {"pre", "post"} <= s]
 print("見逃し / 通過", sum("in" not in s for s in full), "/", len(full))
+full = [s for s in windows.values() if {"pre", "post"} <= s]
+if full:
+    print("実効窓の見逃し / 通過", sum(not s & {"in", "held"} for s in full), "/", len(full),
+          "窓内の保留だけ", sum("held" in s and "in" not in s for s in full))
+else:
+    print("実効窓の見逃し 評価不能")
+print("実効窓の対象外 旧行", counts.pop("旧行", 0), "欠測・不正", counts.pop("欠測・不正", 0))
 print(counts)
 PY
 ```
@@ -120,7 +149,7 @@ SQL
 
 旧版と新版で共通に `stage1.jsonl` から求める指標と、新版だけが `schedule.jsonl` から求める指標を分けます。
 
-- 共通：判断の行の `tick_ms` ごとの開始差、`max(at_ms) − tick_ms`（一巡の所要時間の下限。終了時刻を含まない）、続く2つの巡回の両方で判断された会話の `at_ms` の間隔（判断間隔）と、そのうち360秒以上の数、窓の見逃し（1週間の集計と同じ定義）。
+- 共通：判断の行の `tick_ms` ごとの開始差、`max(at_ms) − tick_ms`（一巡の所要時間の下限。終了時刻を含まない）、続く2つの巡回の両方で判断された会話の `at_ms` の間隔（判断間隔）と、そのうち360秒以上の数、窓の見逃しと実効窓の見逃し（1週間の集計と同じ定義）。実効窓は `window_clock` のある行だけで求めるので、旧版の記録では評価不能です。
 - 新規：予定の数、実開始差、実開始の遅れ（`tick_ms − scheduled_ms`）、所要時間（`duration_ms`）、CLI の待ち時間（`cli_ms`）、終了値ごとの数、予算切れと再試行の数、飛ばし（`overrun`・`delayed`）の数。所要時間は全試行と、判断の行がある正常終了（`exit_code` が `0`）の回を分けます。
 
 欠測は値を補わずに数えます。
@@ -177,15 +206,32 @@ def show(label, values):
 decisions, broken = rows(sys.argv[1], "tick_ms", "at_ms")
 ticks = collections.defaultdict(dict)
 spells = collections.defaultdict(set)
+windows = collections.defaultdict(set)
+legacy = invalid = 0
 for r in decisions:
     if not lo <= r["tick_ms"] < hi:
         continue
     ticks[r["tick_ms"]][r.get("session_id")] = r["at_ms"]
-    if (r.get("state") == "done" and r.get("reason") != "bot_inactive"
-            and r.get("epoch") and r.get("b") is not None):
+    if r.get("state") != "done" or r.get("reason") == "bot_inactive":
+        continue
+    if r.get("epoch") and r.get("b") is not None:
         key = r.get("session_id"), r["epoch"], r.get("updated_ms")
         spells[key].add("in" if r.get("in_window")
                         else "pre" if r["b"] < start_min else "post")
+    if "window_clock" not in r:
+        legacy += 1
+        continue
+    w = r.get("window_ms")
+    if (r["window_clock"] not in ("completed", "updated") or not r.get("epoch")
+            or r.get("b") is None or type(w) not in (int, float)
+            or not 0 < w <= r["at_ms"]):
+        invalid += 1
+        continue
+    age = (r["at_ms"] - w) / 60000
+    key = r.get("provider"), r.get("session_id"), r["epoch"], r["window_clock"], w
+    held = r.get("reason") in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired")
+    windows[key].add("pre" if age < start_min else "post" if age >= end_min
+                     else "held" if held else "in")
 order = sorted(ticks)
 pairs = list(zip(order, order[1:]))
 intervals = [ticks[b][s] - ticks[a][s] for a, b in pairs
@@ -200,6 +246,13 @@ if full:
     print("[共通] 窓の見逃し / 通過", sum("in" not in s for s in full), "/", len(full))
 else:
     print("[共通] 窓の見逃し 評価不能")
+full = [s for s in windows.values() if {"pre", "post"} <= s]
+if full:
+    print("[共通] 実効窓の見逃し / 通過", sum(not s & {"in", "held"} for s in full), "/", len(full),
+          "窓内の保留だけ", sum("held" in s and "in" not in s for s in full))
+else:
+    print("[共通] 実効窓の見逃し 評価不能")
+print("[共通] 実効窓の対象外 旧行", legacy, "欠測・不正", invalid)
 if len(sys.argv) < 3:
     print("[新規] schedule.jsonl がない（旧版）")
     sys.exit()
@@ -293,6 +346,8 @@ JSONL
 [共通] 会話の判断間隔 中央値 600.0秒 最大 690.0秒
 [共通] 360秒以上の判断間隔 2
 [共通] 窓の見逃し / 通過 1 / 2
+[共通] 実効窓の見逃し 評価不能
+[共通] 実効窓の対象外 旧行 6 欠測・不正 0
 [新規] 予定 7 開始 5 壊れた行 1
 [新規] 連続12予定に満たないため比較に使えない
 [新規] 実開始差 中央値 449.5秒 最大 602.0秒
@@ -306,7 +361,7 @@ JSONL
 [新規] 対応しない開始 1 対応しない終了 0 予定の空白 1 逆行 0
 ```
 
-- 共通：判断のある巡回は4回で、最後の判断の行は途中で切れて壊れた行です。s1 は窓の前（50分）の次に窓の後（61.5分）を見て、窓内を見ていないので見逃し1、s2 は窓の前・中・後を見たので通過です。判断間隔は s1 の690秒、s2 の300秒と600秒で、360秒以上は2つです。
+- 共通：判断のある巡回は4回で、最後の判断の行は途中で切れて壊れた行です。s1 は窓の前（50分）の次に窓の後（61.5分）を見て、窓内を見ていないので見逃し1、s2 は窓の前・中・後を見たので通過です。合成の行には `window_clock` がないので、6行とも旧行で、実効窓は評価不能です。判断間隔は s1 の690秒、s2 の300秒と600秒で、360秒以上は2つです。
 - 新規：600000の予定は420秒かかり、900000を `overrun` で飛ばしました。1200000は CLI の上限に達して終了値 `1` です。1500000は `finish` のない対応しない開始、1800000は記録のない予定の空白、最後の行は壊れた行です。予定は300000から2100000までの7回で、12に満たないので比較には使えません。判断の行がある正常終了は、302000、601000、2101000に始まった3回です。
 
 ## 送信を始めた後の照合
@@ -317,7 +372,7 @@ JSONL
 
 1件でも止めるもの：
 
-- 同じ窓への二重送信
+- 同じ窓への二重送信（同じ更新か、Claude の同じ完了 turn への2回目の送信。更新だけが変わった再送を含む）
 - `done` 以外、または抑止中の会話への送信（`prefix_changed`・`prefix_unknown` で保留した会話を含む）
 - 送信の直前60秒以内の本人の入力（同じ世代の user の入力で、`typedBy.by` が host/device のものの `observedAt`）
 - 起こしの応答による道具の使用や外部への送信
