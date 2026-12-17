@@ -828,7 +828,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                         result = "unknown"
                     if result in ("unknown", "pending", "unmatched", "race", "failed"):
                         exit_code = 2
-                    if result in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired"):
+                    if result in ("prefix_changed", "prefix_unknown", "api_unknown",
+                                  "api_expired", "daily_limit"):
                         choice = Decision("none", result)
                         effective = "none"
                         result = "observe"

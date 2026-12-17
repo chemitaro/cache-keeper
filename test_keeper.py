@@ -880,6 +880,74 @@ class DailyLimit(TickFixture):
                 db.execute("update attempts set result='failed' where epoch=?", (EPOCH,))
 
 
+    def test_manual_and_scheduled_hold_preserve_control_and_checks(self):
+        self.legacy(24)
+        with sqlite3.connect(self.path) as db:
+            db.execute("update attempts set result='sent'")
+        for scheduled in (None, NOW):
+            self.assertEqual(k.tick(self.root, self.state, dict(ENABLED, always=[SID]),
+                                    self.cli, lambda: NOW, scheduled_ms=scheduled), 0)
+            row = self.observations()[-1]
+            for record in (row, self.rows()[-1]):
+                self.assertEqual((record["action"], record["reason"], record["result"]),
+                                 ("none", "daily_limit", "observe"))
+            self.assertEqual((row["effective"], row["control"], row["send_ms"], row["send_c"]),
+                             ("none", "always", NOW, 55))
+        self.assertEqual(len(self.rows("attempts")), 24)
+        self.assertFalse(self.rows("window_attempts"))
+
+    def test_disabled_and_unresolved_precede_quota(self):
+        self.legacy(24)
+        with sqlite3.connect(self.path) as db:
+            db.execute("update attempts set result='sent'")
+        for override in (dict(send=False), dict(owner_log_ready=False), dict(verified=[])):
+            self.assertEqual(self.tick(**{**ENABLED, **override}), 0)
+            self.assertEqual(self.rows()[-1]["reason"], "recent")
+        for provider in ("codex", "antigravity"):
+            self.agent["agent"] = provider
+            self.assertEqual(self.tick(**ENABLED), 0)
+            self.assertEqual(self.rows()[-1]["reason"], "recent")
+        self.agent["agent"] = "claude"
+        with sqlite3.connect(self.path) as db:
+            db.execute("update attempts set epoch=?, result='unknown', request='req' "
+                       "where updated_ms=0", (EPOCH,))
+        waits = []
+
+        def query(*args):
+            if args[:2] == ("agent", "wait"):
+                waits.append(args[2])
+            return self.cli(*args)
+
+        for enabled in (False, True):
+            config = dict(ENABLED, send=enabled, always=[SID])
+            self.assertEqual(k.tick(self.root, self.state, config, query, lambda: NOW), 2)
+            self.assertEqual(self.rows()[-1]["reason"], "receipt_unknown")
+        self.assertEqual(waits, ["req", "req"])
+        self.assertEqual(len(self.rows("attempts")), 24)
+        self.assertFalse(self.rows("window_attempts"))
+
+    def test_midnight_during_recheck(self):
+        self.legacy(24)
+        midnight = 2_000_073_600_000
+        self.now = midnight - 1
+        self.agent["updatedAt"] = midnight - 55 * 60000
+        self.turn("next", self.agent["updatedAt"])
+
+        def cross(*args):
+            if args == ("agent", "list") and args in self.calls:
+                self.now = midnight
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                raise TimeoutError
+            return self.cli(*args)
+
+        k.tick(self.root, self.state, ENABLED, cross, lambda: self.now, scheduled_ms=self.now)
+        row = self.observations()[-1]
+        self.assertEqual((row["at_ms"], row["send_ms"]), (midnight - 1, midnight))
+        self.assertEqual([r["quota_day"] for r in self.rows("attempts")], [23148] * 24 + [23149])
+        self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), 1)
+
+
 class Compatibility(TickFixture):
     def test_reservations_survive_interruption_and_both_kinds_of_duplicate(self):
         def interrupt(*args):

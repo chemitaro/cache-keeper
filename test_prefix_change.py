@@ -1073,7 +1073,17 @@ class Patrol(PrefixFixture):
     def test_late_api_hold_preserves_budget(self):
         self.check_budget(lambda: self.write(self.mark, self.request), "api_unknown")
 
+    def test_daily_hold_preserves_budget(self):
+        self.check_budget(lambda: None, "daily_limit")
+
     def check_budget(self, change, reason):
+        self.state.mkdir(mode=0o700)
+        with closing(k.ledger(self.state / "keeper.sqlite3")) as db, db:
+            db.executemany(
+                "insert into attempts(session_id,epoch,updated_ms,result,quota_day) "
+                "values(?,'old',?,'sent',23148)",
+                [(sid, i) for sid in (SID, "sample-10") for i in range(24)],
+            )
         for i in range(11):
             sid = f"sample-{i}"
             self.agents.append(dict(self.agent, orcaSessionId=sid))
@@ -1097,7 +1107,9 @@ class Patrol(PrefixFixture):
         self.assertEqual(self.tick(**ENABLED), 0)
         self.assertEqual(self.rows()[0]["reason"], reason)
         self.assertEqual(self.rows()[-1]["result"], "limit")
-        self.assertEqual(len(self.rows("attempts")), 10)
+        self.assertEqual(len(self.rows("attempts")), 48 + 10)
+        self.assertEqual([r["session_id"] for r in self.rows("window_attempts")],
+                         [f"sample-{i}" for i in range(10)])
         self.assertEqual(len(self.rows("sends")), 10)
         self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), 10)
 

@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -8,7 +9,7 @@ from pathlib import Path
 FOLDER = Path(__file__).resolve().parent
 MINUTE = 60000
 ORIGIN = 100 * MINUTE
-HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired")
+HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit")
 
 
 def block(path, opener, closer):
@@ -128,13 +129,27 @@ class EvaluationScripts(unittest.TestCase):
     def test_holds_cover_every_hold_reason(self):
         for reason in HOLDS:
             with self.subTest(reason=reason):
-                rows = [row("h", 50), row("h", 54, reason=reason), row("h", 60)]
+                rows = [row("h", 50), row("h", 54, reason=reason, control="always"), row("h", 60)]
                 self.expect(rows, 0, 1, held=1)
                 self.assertIn(f"'{reason}': 1", self.run_script("weekly", rows))
 
 
 class Readme(unittest.TestCase):
     text = (FOLDER / "README.md").read_text(encoding="utf-8")
+
+    def test_daily_queries(self):
+        sql = block("README.md", "sqlite3 -readonly keeper.sqlite3 <<'SQL'\n", "\nSQL\n")
+        with sqlite3.connect(":memory:") as db:
+            db.executescript("""
+                create table attempts(session_id, quota_day);
+                insert into attempts values('sample',1),('sample',1),('sample',2),('other',1);
+                create table decisions(session_id, at_ms, reason);
+                insert into decisions values('sample',3,'daily_limit'),('sample',4,'early'),
+                                            ('other',5,'daily_limit');
+            """)
+            queries = [q for q in sql.split(";") if q.strip()]
+            self.assertEqual([db.execute(q).fetchall() for q in queries],
+                             [[(1, 2), (2, 1)], [(3, "daily_limit")]])
 
     def test_decision_order(self):
         rules = section(self.text, "## 動き")
