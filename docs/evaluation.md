@@ -39,6 +39,46 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 | `result` | 処理結果。観測だけなら `observe`。送信時は `sent`、`pending`、`unknown`、`limit` など |
 | `send_ms`、`send_c` | 送信の直前に `c` を取り直したときだけ付く、その確認時刻と `c`。送信の直前の先頭の検査（`prefix_changed`・`prefix_unknown`）で止めた行には付かず、呼び出しの検査（`api_unknown`・`api_expired`）で止めた行には付く。実際の送信時刻は台帳の `sends` を見る |
 
+## 圧縮候補の観測
+
+既定は無効です。`send=false` のまま設定に `"compact_observe": true` を加え、次巡以降の `stage1.jsonl` を調べます。手動・常駐とも Claude の chat の最終判断について、上から最初に一致した行だけに `compact` が付きます。
+
+| 条件 | `compact.trigger` |
+|---|---|
+| `action=miss`（同じ会話・世代・更新の前回が `early`） | `miss` |
+| `action=none` かつ `result=observe` で右記の理由 | `reason` の値。 `prefix_changed`、`prefix_unknown`、`api_expired`、`api_unknown`、`daily_limit`、`cost_over`、`cost_unknown_streak`、`cost_clock`、`role_changed`、`role_unknown`、`worker_unknown`、`dispatch_unknown`、`recent_input`、`input_unknown`、`work_unknown` |
+| `effective=wake` で右記の結果 | `result` の値。 `limit`、`expired`、`unsafe_c` |
+| `action=sleep`、`effective=sleep`、`reason=idle` | `idle` |
+
+初見や繰り返しの `cold`、単に送信を無効にした起こし、配送済みや未確定の行は含みません。追加照会は対象行だけで、読取時間ぶん後続の判断時刻が進むことがあります。
+
+- `reasons` は拒否理由をすべて含み、空のときだけ `candidate=true` です。役割・状態などの不適格は `ineligible`。Home や稼働中の直属の配下がいる親も停止・除外などの制約を受けます。`always` は圧縮条件を緩めません。
+- `input_age_ms` は同世代の最新の本人入力（host または device）から判断までのミリ秒です。900000 未満は `input_recent`、読取失敗や不明は `input_unknown`。入力中の `typing` と待ち行列ありの `queued` は両方とも明示的に false の場合だけ通ります。不明は `null` で、現在は必ず `typing_unknown` と `queue_unknown` が付きます。
+- `compact_cost`（圧縮費用）と `next_upper`（圧縮後の次回利用上限）の合計が `plain_lower`（未圧縮の次回利用下限）以上なら `not_cheaper` です。単位は 10⁻⁸ 米ドル相当。現在は比較根拠がなく三額とも `null`、`cost_unknown` なので候補はゼロです。
+
+次の例はファイル全体の評価件数、候補件数、きっかけと拒否理由の件数を示します。保留は巡回ごとに数え、1件に複数の理由が付きます。固有会話数や節約額は求められません。
+
+```sh
+python3 -IB - "${1:-$HOME/.local/state/cache-keeper/stage1.jsonl}" <<'COMPACT'
+import json, sys
+from collections import Counter
+
+triggers, reasons = Counter(), Counter()
+candidates = 0
+with open(sys.argv[1], encoding="utf-8") as rows:
+    for line in rows:
+        item = json.loads(line).get("compact")
+        if item is not None:
+            triggers[item["trigger"]] += 1
+            reasons.update(item["reasons"])
+            candidates += item["candidate"]
+print(json.dumps(dict(evaluated=sum(triggers.values()), candidates=candidates,
+                      triggers=triggers, reasons=reasons)))
+COMPACT
+```
+
+観測は圧縮を送らず、起こしの判断、日次24回の上限、週次費用による停止も変えません。`compact_observe` を false に戻すか削除すると次巡から追記が止まり、過去行は残ります。旧版に戻す前にはキーを削除します。
+
 ## 1週間の集計
 
 最初の `tick_ms` から7日間を切り出して数えます。窓の値は設定の `start`・`end`（既定 53・59）に合わせます。
