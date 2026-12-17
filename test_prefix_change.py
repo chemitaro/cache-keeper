@@ -746,6 +746,7 @@ class Patrol(PrefixFixture):
             self.tick(**ENABLED)
             row = self.observations()[-1]
             self.assertEqual((row["window_clock"], row["window_ms"], row["effective"]),
+                             ("completed", UPDATED, "miss") if provider == "codex" else
                              ("updated", self.agent["updatedAt"], "wake"))
         self.assertFalse(self.rows("attempts"))
 
@@ -1134,7 +1135,9 @@ class Patrol(PrefixFixture):
         for provider in ("codex", "antigravity"):
             self.agent["agent"] = provider
             self.assertEqual(self.tick(**ENABLED), 0)
-            self.assertEqual(self.rows()[-1]["reason"], "recent")
+            self.assertEqual(self.rows()[-1]["reason"],
+                             "outside_window" if provider == "codex" else "recent")
+            self.assertFalse(self.rows("attempts"))
         self.agent["agent"] = "claude"
         with closing(k.ledger(self.state / "keeper.sqlite3")) as db, db:
             db.execute(
@@ -1306,7 +1309,7 @@ class Command(PrefixFixture):
                     [
                         (name, required, None, i if i <= keys else 0)
                         for i, name in enumerate(names.split(), 1)
-                    ],
+                    ] + ([("provider", 1, "'claude'", 0)] if table == "attempts" else []),
                 )
             output = (
                 "\n".join(db.iterdump()) + (self.state / "stage1.jsonl").read_text()
