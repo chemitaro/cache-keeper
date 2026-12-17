@@ -1,7 +1,9 @@
 """Read-only aggregate of local Codex usage notifications."""
 
+from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -127,3 +129,102 @@ def select_inputs(home):
             files[paths[0][0]] = session
     counts["files"] = len(files)
     return files, counts
+
+
+# Only capture the timestamp and the two fixed numeric projections.
+MILLISECOND = timedelta(milliseconds=1)
+HEADER = re.compile(
+    rb'{"timestamp":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z)",'
+    rb'(?:"ordinal":-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?,)?'
+    rb'"type":"(?:(?:response_item|turn_context|session_meta|compacted)"|'
+    rb'event_msg","payload":{"type":"([a-zA-Z0-9_]+)")(?=[,}])')
+USAGE = b"{" + b",".join(
+    b'"' + name + rb'":(0|[1-9][0-9]{0,18})' for name in
+    (b"input_tokens", b"cached_input_tokens", b"cache_write_input_tokens",
+     b"output_tokens", b"reasoning_output_tokens", b"total_tokens")) + b"}"
+TOKEN = re.compile(rb',"info":{"total_token_usage":' + USAGE
+                   + rb',"last_token_usage":' + USAGE + rb'(?=[,}])')
+
+
+def project(line):
+    header = HEADER.match(line)
+    if not header:
+        raise ValueError
+    if header[2] != b"token_count":
+        return None
+    usage = TOKEN.match(line, header.end())
+    if not usage:
+        raise ValueError
+    timestamp = datetime.fromisoformat(header[1][:-1].decode("ascii"))
+    ms = (timestamp - datetime.min) // MILLISECOND
+    values = tuple(map(int, usage.groups()))
+    if max(values) >= 2**63:
+        raise ValueError
+    for i, c, w, o, q, t in (values[:6], values[6:]):
+        if not i or c + w > i or q > o or t != i + o:
+            raise ValueError
+    return ms, values[:6], values[6:]
+
+
+def pairs(rows, counts):
+    previous = None
+    for row in rows:
+        try:
+            current = project(row)
+        except ValueError:
+            counts["missing"] = counts.get("missing", 0) + 1
+            previous = None
+            continue
+        if current is None:
+            continue
+        now, total, last = current
+        if previous:
+            then, baseline, prior = previous
+            if total == baseline and last == prior:
+                counts["repeated"] = counts.get("repeated", 0) + 1
+                continue
+            if now > then and all(a - b == c for a, b, c in zip(total, baseline, last)):
+                yield now - then, prior[0], last
+            else:
+                counts["breaks"] = counts.get("breaks", 0) + 1
+        previous = current
+
+
+MINUTES = (0, 1, 5, 10, 15, 20, 25, 28, 29, 30, 31, 32, 35, 40, 45,
+           50, 53, 59, 60, 65, 90, 120, 360, 720, 1440)
+
+
+def summarize(observations):
+    tables = {size: [dict(minutes=m, n=0, sessions=set(), zero=0, partial=0, full=0,
+                          input=0, cached=0, written=0) for m in MINUTES]
+              for size in ("below_1024", "at_least_1024")}
+    for session, ms, prior, last in observations:
+        i, c, w = last[:3]
+        size = "below_1024" if min(prior, i) < 1024 else "at_least_1024"
+        row = tables[size][bisect_right(MINUTES, ms // 60000) - 1]
+        row["n"] += 1
+        row["sessions"].add(session)
+        row["input"] += i
+        row["cached"] += c
+        row["written"] += w
+        row["zero" if not c else "full" if c == i else "partial"] += 1
+
+    for rows in tables.values():
+        for row in rows:
+            row["sessions"] = len(row["sessions"])
+            n = row["n"]
+            row["zero_rate"] = [row["zero"], n] if n else None
+            row["read_share"] = [row["cached"], row["input"]] if n else None
+
+    markers = dict(first_zero=None, half_zero=None, last_read=None)
+    for row in tables["at_least_1024"]:
+        if not row["n"]:
+            continue
+        point = {key: row[key] for key in ("minutes", "n", "sessions")}
+        if row["zero"] and not markers["first_zero"]:
+            markers["first_zero"] = point
+        if row["zero"] * 2 >= row["n"] and not markers["half_zero"]:
+            markers["half_zero"] = point
+        if row["zero"] < row["n"]:
+            markers["last_read"] = point
+    return tables, markers

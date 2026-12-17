@@ -127,3 +127,87 @@ class Inputs(unittest.TestCase):
 
         with patch.object(sqlite3, "connect", changed), self.assertRaises(OSError):
             measure.select_inputs(self.home)
+
+
+FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+          "output_tokens", "reasoning_output_tokens", "total_tokens")
+USE = (2000, 1500, 400, 10, 5, 2010)
+
+
+def event(second, total, last=USE, ordinal=None):
+    row = {"timestamp": f"2026-01-01T00:00:{second:02d}.000Z"}
+    if ordinal is not None:
+        row["ordinal"] = ordinal
+    row.update(type="event_msg", payload=dict(type="token_count", info=dict(
+        total_token_usage=dict(zip(FIELDS, total)), last_token_usage=dict(zip(FIELDS, last)))))
+    return json.dumps(row, separators=(",", ":")).encode() + b"\n"
+
+
+def multiple(n):
+    return tuple(n * x for x in USE)
+
+
+class Notifications(unittest.TestCase):
+    def test_adjacency(self):
+        first = event(0, USE)
+        prefix = first.split(b'"event_msg"')[0]
+        noise = [prefix + b'"' + kind + b'","data":"\xff' + first for kind in
+                 (b"response_item", b"turn_context", b"session_meta", b"compacted")]
+        noise.append(prefix + b'"event_msg","payload":{"type":"other","data":"\xff' + first)
+        counts = {}
+        rows = [first, *noise, event(1, USE), event(2, multiple(2), ordinal=9),
+                event(2, multiple(3)), event(1, multiple(4)), event(3, multiple(6)),
+                event(4, USE), event(7, multiple(2))]
+        self.assertEqual(list(measure.pairs(rows, counts)), [(2000, 2000, USE), (3000, 2000, USE)])
+        self.assertEqual(counts, dict(repeated=1, breaks=4))
+
+    def test_missing_splits_series(self):
+        row = event(1, multiple(2))
+        bad = [b"?" + row, row.replace(b"01-01T", b"02-30T"),
+               row.replace(b"event_msg", b"unknown"), row.replace(b'"info"', b'"extra"'),
+               row.replace(b'"output_tokens":10,', b'')]
+        for values in [(0, 0, 0, 0, 0, 0), (1, 1, 1, 0, 0, 1), (1, 0, 0, 1, 2, 2),
+                       (1, 0, 0, 0, 0, 2), (2**63, 0, 0, 0, 0, 2**63)]:
+            bad.extend([event(1, values), event(1, multiple(2), values)])
+        for value in (None, True, -1, 2**80, 1.5):
+            bad.append(event(1, multiple(2), (value, *USE[1:])))
+        for broken in bad:
+            counts = {}
+            rows = [event(0, USE), broken, event(2, multiple(2)), event(3, multiple(3))]
+            self.assertEqual(list(measure.pairs(rows, counts)), [(1000, 2000, USE)])
+            self.assertEqual(counts, {"missing": 1})
+
+
+class Distribution(unittest.TestCase):
+    def test_boundaries(self):
+        edges = [0, 1, 5, 10, 15, 20, 25, 28, 29, 30, 31, 32, 35, 40, 45,
+                 50, 53, 59, 60, 65, 90, 120, 360, 720, 1440]
+        observations = [("a", m * 60000 + offset, 1024, USE)
+                        for m in edges[1:] for offset in (-1, 0, 1)]
+        tables, markers = measure.summarize(observations)
+        rows = tables["at_least_1024"]
+        self.assertEqual([r["minutes"] for r in rows], edges)
+        self.assertEqual([r["n"] for r in rows], [1] + [3] * 23 + [2])
+        self.assertEqual(markers, dict(first_zero=None, half_zero=None,
+                                      last_read=dict(minutes=1440, n=2, sessions=1)))
+        self.assertTrue(all(r["zero_rate"] is None and r["read_share"] is None
+                            for r in tables["below_1024"]))
+
+    def test_recovery_and_denominators(self):
+        cold = (1024, 0, 1024, 0, 0, 1024)
+        full = (1024, 1024, 0, 0, 0, 1024)
+        small = (1023, 0, 0, 0, 0, 1023)
+        tables, markers = measure.summarize([
+            ("a", 1, 1023, USE), ("b", 1, 1024, small),
+            ("a", 1, 1024, cold), ("a", 2, 1024, full), ("b", 3, 1024, USE),
+            ("a", 60000, 2000, cold), ("a", 60001, 2000, USE),
+            ("b", 300000, 2000, full)])
+        self.assertEqual(tables["below_1024"][0]["n"], 2)
+        row = tables["at_least_1024"][0]
+        self.assertEqual([row[k] for k in ("zero", "partial", "full", "written")],
+                         [1, 1, 1, 1424])
+        self.assertEqual(row["zero_rate"], [1, 3])
+        self.assertEqual(row["read_share"], [2524, 4048])
+        self.assertEqual(markers, dict(first_zero=dict(minutes=0, n=3, sessions=2),
+                                      half_zero=dict(minutes=1, n=2, sessions=1),
+                                      last_read=dict(minutes=5, n=1, sessions=1)))
