@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import keeper
 import measure_agy
+from measurement_checks import checked_reader, check_failures
 from test_keeper import EPOCH, NOW, SID, TickFixture
 
 
@@ -18,7 +19,7 @@ class Measurement(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
+        self.home = Path(tmp.name).resolve()
         self.stage = self.home / ".local/state/cache-keeper/stage1.jsonl"
         self.db = self.home / "Library/Application Support/Orca/agent-session-domain.db"
         self.stage.parent.mkdir(parents=True)
@@ -69,41 +70,77 @@ class Measurement(unittest.TestCase):
                                ambiguous=2, invalid_keys=2, unknown_stage=2, unfinished=1).items():
             self.assertEqual(result[key], value, key)
 
-    def test_checkpoint_only_and_column_allowlist(self):
+    def test_wal_turns(self):
         self.decision()
         self.item(1, 100)
         self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA wal_autocheckpoint=0")
         self.item(2, 200)
-        connect = sqlite3.connect
-        reads = set()
-
-        def authorize(action, table, column, *unused):
-            if action == sqlite3.SQLITE_READ:
-                reads.add((table, column))
-                if table != "journal_items" or column not in {
-                        "session_id", "epoch", "root", "hidden", "kind", "ordinal",
-                        "turn_completed_at"}:
-                    return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK
-
-        def guarded(*args, **kwargs):
-            conn = connect(*args, **kwargs)
-            conn.set_authorizer(authorize)
-            return conn
-
-        before = self.snapshot()
-        with patch("sqlite3.connect", guarded):
+        allowed = {"session_id", "epoch", "root", "hidden", "kind", "ordinal",
+                   "turn_completed_at"}
+        with checked_reader(self, allowed, 2):
             result = measure_agy.measure(self.home)
-        self.assertTrue(reads)
-        self.assertEqual(result["turns"], 1)
+        self.assertEqual((result["turns"], result["pairs"]), (2, 1))
         self.assertTrue(result["wal"])
-        self.assertEqual(self.snapshot(), before)
+        self.conn.execute("BEGIN")
+        self.conn.execute("UPDATE journal_items SET hidden=1 WHERE ordinal=2")
+        self.assertEqual(measure_agy.measure(self.home)["turns"], 2)
+        self.conn.commit()
+        self.assertEqual(measure_agy.measure(self.home)["turns"], 1)
+        self.conn.execute("DELETE FROM journal_items WHERE ordinal=1")
+        self.assertEqual(measure_agy.measure(self.home)["turns"], 0)
+
+    def test_one_snapshot_across_queries_and_sessions(self):
+        sessions = ("alpha", "beta")
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA wal_autocheckpoint=0")
+        for session in sessions:
+            self.decision(session)
+            self.item(1, 100, session)
+        connect = sqlite3.connect
+        committed = False
+
+        class Cursor(sqlite3.Cursor):
+            def fetchone(cursor):
+                nonlocal committed
+                row = super().fetchone()
+                if not committed:
+                    self.conn.execute("BEGIN")
+                    for session in sessions:
+                        self.item(2, None, session, kind="message")
+                        self.item(3, 300100, session)
+                    self.conn.commit()
+                    committed = True
+                return row
+
+        class Reader(sqlite3.Connection):
+            def execute(reader, sql, *args):
+                if sql == measure_agy.OTHER_ITEMS:
+                    return reader.cursor(Cursor).execute(sql, *args)
+                return super().execute(sql, *args)
+
+        def read(*args, **kwargs):
+            return connect(*args, factory=Reader, **kwargs)
+
+        with patch("sqlite3.connect", read):
+            first = measure_agy.measure(self.home)
+        self.assertTrue(committed)
+        second = measure_agy.measure(self.home)
+        for result, expected in ((first, (0, 2, 0, 0)), (second, (2, 4, 2, 2))):
+            five = next(b for b in result["bands"] if b["minutes"] == 5)
+            self.assertEqual((result["known_items"], result["turns"], result["pairs"],
+                              five["pairs"]), expected)
+
+    def test_db_failures(self):
+        self.decision()
+        self.item(1, 100)
+        check_failures(self, measure_agy.main, "measure_agy: input unavailable")
 
     def snapshot(self):
         return {p: (p.read_bytes(), p.stat().st_mtime_ns)
                 for p in self.home.rglob("*") if p.is_file()}
 
-    def test_main_database_change_rejects_result(self):
+    def test_mtime_change_is_harmless(self):
         connect = sqlite3.connect
 
         def changed(*args, **kwargs):
@@ -111,8 +148,8 @@ class Measurement(unittest.TestCase):
             os.utime(self.db, ns=(t, t))
             return connect(*args, **kwargs)
 
-        with patch("sqlite3.connect", changed), self.assertRaises(OSError):
-            measure_agy.measure(self.home)
+        with patch("sqlite3.connect", changed):
+            self.assertFalse(measure_agy.measure(self.home)["wal"])
 
     def test_empty_selection_still_validates_columns(self):
         self.conn.execute("DROP TABLE journal_items")
