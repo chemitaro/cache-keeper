@@ -194,3 +194,117 @@ class Safety(EvidenceFixture):
         k.resolve_codex(self.log, self.db, self.root, NOW+601000)
         self.assertEqual([r["state"] for r in self.rows("codex_wakes")], ["unknown", "hit", "unknown"])
         self.assertIsNone(k.codex_hold(self.log))
+
+
+class Weekly(EvidenceFixture):
+    def setUp(self):
+        super().setUp()
+        self.state.mkdir(mode=0o700)
+        self.log = k.ledger(self.state / "keeper.sqlite3")
+        self.addCleanup(self.log.close)
+        self.week = k.week_start(NOW)
+        self.now = self.week+k.WEEK+65*k.MINUTE
+        self.config = self.root / "config.json"
+        self.config.write_text('{"codex_send":false}')
+
+    def book(self, a):
+        with self.log:
+            self.log.execute("""insert into attempts(session_id,epoch,updated_ms,result,op,
+                delivery,cost_ms,cost_done_ms,cost_anchor,turn_id,provider) values
+                (:session_id,:epoch,:updated_ms,:result,:op,:delivery,:cost_ms,:cost_done_ms,
+                 :cost_anchor,:turn_id,'codex')""", a)
+            self.log.execute("""insert into cost_weeks(provider,week,reservations,status)
+                values('codex',?,1,'open') on conflict(provider,week) do update set
+                reservations=reservations+1""", (k.week_start(a["cost_ms"]),))
+
+    def command(self, *args):
+        import io
+        argv = ["keeper.py", "--state-dir", str(self.state), "--orca-dir", str(self.root),
+                "--codex-dir", str(self.root), "--config", str(self.config), *(args or ["--weekly-cost"])]
+        with patch("sys.argv", argv), patch.object(k, "wall_ms", return_value=self.now), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = k.main()
+        return code, json.loads(out.getvalue() or "null")
+
+    def test_example_and_repeat(self):
+        self.add_turn("q", NOW, [9000])
+        self.add_turn("u", NOW+1200000, [8000])
+        self.book(self.attempt())
+        code, report = self.command()
+        self.assertEqual((code, report["status"]), (0, "empty"))
+        data = report["codex"]
+        self.assertEqual((data["wake"], data["saved"], data["status"], data["saved_tokens"]),
+                         (1360000, 6080000, "under", 8000))
+        self.assertEqual(self.command(), (code, report))
+
+    def test_pricing_boundaries_and_independent_stop(self):
+        self.add_turn("q", NOW, [9000], 272000)
+        self.add_turn("u", NOW+9*k.MINUTE, [8000])
+        self.book(self.attempt())
+        with self.log:
+            self.log.execute("""insert into cost_weeks(provider,week,status,reservations,stop,report)
+                values('claude',?,'over',1,'cost_over','{"status":"over"}')""", (self.week,))
+        code, report = self.command()
+        data = report["codex"]
+        self.assertEqual((code, data["wake"], data["saved"], data["stop"]),
+                         (2, 210960000, 0, "cost_over"))
+        date = datetime.fromtimestamp(self.week/1000, timezone.utc).date().isoformat()
+        self.assertEqual(self.command("--resume-cost", date, "--cost-provider", "codex")[0], 0)
+        self.assertIsNone(k.cost_hold(self.log, self.now, "codex"))
+        self.assertEqual(k.cost_hold(self.log, self.now), "cost_over")
+
+    def test_deadline_and_two_unknown_weeks(self):
+        a = self.attempt("unknown")
+        self.book(dict(a, cost_done_ms=None))
+        self.assertEqual(self.command()[0], 75)
+        self.now = self.week+k.WEEK+k.DAY_MS
+        self.assertIsNone(self.command()[1]["codex"]["stop"])
+        self.book(dict(a, updated_ms=NOW, cost_ms=NOW+k.WEEK, cost_done_ms=None))
+        self.now += k.WEEK
+        code, data = self.command()
+        self.assertEqual((code, data["codex"]["stop"]), (2, "cost_unknown_streak"))
+
+    def test_high_band(self):
+        self.add_turn("q", NOW, [9000], 272001)
+        self.book(self.attempt())
+        data = self.command()[1]["codex"]
+        self.assertEqual(data["wake"], 421901600)
+        self.assertEqual(data["tokens"]["long"], [272001, 9000, 800, 10])
+
+    def test_cross_week(self):
+        boundary = self.week+k.WEEK
+        self.add_turn("prior", boundary-1800000, [8000])
+        self.add_turn("q", boundary-600000, [9000])
+        self.add_turn("r", boundary+600000, [9000])
+        self.add_turn("u", boundary+1800000, [8000])
+        a = self.attempt()
+        with self.db:
+            self.db.execute("update journal_submission_attempts set submitted_at=?", (boundary-600000,))
+            self.db.execute("insert into journal_submission_attempts values (?,?,?,?,?,0)",
+                            (SID, EPOCH, "op2", "r", boundary+600000))
+        self.book(dict(a, cost_anchor="tprior", cost_ms=boundary-600000, cost_done_ms=boundary-599800))
+        self.book(dict(a, cost_ms=boundary+600000, cost_done_ms=boundary+600200,
+                       updated_ms=boundary, op="op2", cost_anchor="tq", turn_id="tr"))
+        data = self.command()[1]["codex"]
+        self.assertEqual((data["wake"], data["saved"], data["crossing"]), (1360000, 0, 1))
+        self.now += k.WEEK
+        data = self.command()[1]["codex"]
+        self.assertEqual((data["wake"], data["saved"]), (1360000, 6080000))
+
+    def test_bad_config(self):
+        self.config.write_text('{"codex_send":1}')
+        self.assertEqual(self.command()[0], 64)
+
+    def test_concurrent_change_keeps_week_open(self):
+        self.add_turn("q", NOW, [9000])
+        self.book(self.attempt())
+        original = k.codex_events
+
+        def change(stream, now):
+            with self.log:
+                self.log.execute("update attempts set result='race'")
+            return original(stream, now)
+
+        with patch.object(k, "codex_events", change):
+            self.assertEqual(self.command()[0], 75)
+        self.assertEqual(self.rows("cost_weeks")[0]["status"], "open")
