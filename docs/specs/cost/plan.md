@@ -2,7 +2,7 @@
 
 ## 順序・依存
 
-B1 の先頭 `0ea4d50dfdeabc8c6eac138dacabb7875b16b55a` を基点とする。main へ載せ替える場合は基点と検証コマンドを更新して仕様を再固定する。方式は sdd。台帳の照合経路と公式価格を確認でき、記録形式が対応しない場合は欠測にするため、実機での介入実験を前提にしない。
+main `4d4edc289a4d0d13746bc15f6ab3f693108580e3`（B1 の先頭 0ea4d50 と同じ tree をマージしたもの）を基点とする。方式は sdd。台帳の照合経路と公式価格を確認でき、記録形式が対応しない場合は欠測にするため、実機での介入実験を前提にしない。
 
 ## 実装step
 
@@ -23,7 +23,7 @@ B1 の先頭 `0ea4d50dfdeabc8c6eac138dacabb7875b16b55a` を基点とする。mai
 
 - 途中のコードレビューはなし。最終品質ゲートは上記基点から S3 完了候補までの全差分を新規キャンペーンで扱う。requirement.md、design.md、plan.md を固定する。
 - functional-correctness、requirements-closure に test-adequacy、security-baseline を追加する。仕様・最終の両レビューで費用の定義と単価、反実仮想、照合、連続性と週界・同額の境界、欠測、計算量、停止と再開、報告の秘匿を確認する。
-- test_commands は同一候補で順に `python3 -B -m unittest discover -s . -p 'test_*.py'`、`git diff --check 0ea4d50dfdeabc8c6eac138dacabb7875b16b55a HEAD`。両方 exit 0 を要する。
+- test_commands は同一候補で順に `python3 -B -m unittest discover -s . -p 'test_*.py'`、`git diff --check 4d4edc289a4d0d13746bc15f6ab3f693108580e3 HEAD`。両方 exit 0 を要する。
 - record_paths は `docs/specs/cost/report.md` のみ。最終合格まで `.workbench/review-records/cost/report.md` に蓄積し、引継ぎで絶対パス、SHA-256、仕様合格コミットを照合する。合格後に記録だけを一度コミットする。
 - second_opinion は none。merge は owner。
 
