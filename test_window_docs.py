@@ -93,6 +93,11 @@ class EvaluationScripts(unittest.TestCase):
     def test_completion_window_counts_spells_across_updates(self):
         self.expect(CROSSING + SKIPPED, 1, 2)
 
+    def test_codex_window_and_hold(self):
+        rows = [row("example", age, provider="codex", reason="codex_pending")
+                for age in (17, 18, 24)]
+        self.expect(rows, 0, 1, held=1)
+
     def test_only_old_rows_cannot_be_evaluated(self):
         rows = [old(r) for r in CROSSING + SKIPPED]
         self.expect(rows, None, legacy=5)
@@ -168,7 +173,7 @@ class Readme(unittest.TestCase):
                  "`unsafe_c`", "`prefix_changed`", "`api_unknown`", "`api_expired`"]
         positions = [rules.index(token) for token in order]
         self.assertEqual(positions, sorted(positions))
-        for phrase in ("最新の完了ターン", "Codex と Antigravity", "b"):
+        for phrase in ("最新の完了ターン", "Codex は c の18分以上24分未満", "Antigravity は b"):
             self.assertIn(phrase, rules)
 
     def test_settings_name_the_clock(self):

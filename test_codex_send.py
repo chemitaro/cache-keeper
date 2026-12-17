@@ -526,3 +526,30 @@ class Patrol(EvidenceFixture):
         with patch.object(k, "codex_events", side_effect=AssertionError):
             self.patrol(send=False)
         self.assertFalse(any(call[:2] == ("agent", "read") for call in self.calls))
+
+
+class Guide(TickFixture):
+    def test_configuration_and_first_week_sql(self):
+        from pathlib import Path
+        root = Path(k.__file__).parent
+        self.assertIs(k.load_config(root/"config.example.json")["codex_send"], False)
+        sample = (root/"README.md").read_text().split("## Codex の有効化")[1]
+        config = self.root/"config.json"
+        config.write_text(sample.split("```json\n")[1].split("```")[0])
+        options = k.load_config(config)
+        self.assertTrue(options["codex_send"])
+        self.assertIn("codex", options["verified"])
+        section = (root/"docs/evaluation.md").read_text().split("## Codex の初週報告")[1]
+        sql = section.split("```sql\n")[1].split("```")[0]
+        db = k.ledger(self.root/"example.db")
+        self.addCleanup(db.close)
+        for n, state in enumerate(("hit", "miss", "pending", "unknown")):
+            db.execute("""insert into attempts(session_id,epoch,updated_ms,cost_ms,provider)
+                values(?,?,?,?,'codex')""", (SID, EPOCH, n, NOW+n*k.DAY_MS))
+            db.execute("""insert into codex_wakes(session_id,epoch,updated_ms,seq,state)
+                values(?,?,?,?,?)""", (SID, EPOCH, n, n+1, state))
+        for days, expected in [(0, (0, None)), (1, (1, 1)), (2, (2, 0.5)), (8, (4, 0.5))]:
+            params = dict(start_ms=NOW, as_of=NOW+days*k.DAY_MS)
+            details, summary, weeks = [db.execute(q, params).fetchall() for q in sql.split(";") if q.strip()]
+            self.assertEqual((len(details), summary[0][-1]), expected)
+            self.assertEqual(weeks, [])

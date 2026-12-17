@@ -22,8 +22,8 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 | `provider` | 提供元（`claude`、`codex`、`antigravity`） |
 | `role` | 役割。`home`（bot の Home）、`waiting`（稼働中の直属 worker を待つ統括）、`finished`（最新の依頼が completed/failed の worker）、`open`（依頼中の worker）、`former`（元統括）、`bot`（bot の別室）、`chat`（その他） |
 | `a`、`b`、`c` | 実作業、更新、最新の完了 turn からの分。`c` は起こしの応答やまとめも含む。未来の時刻なら負 |
-| `window_clock` | 窓の判断に使った時計。Claude は `completed`（最新の完了 turn）、Codex と Antigravity は `updated`（更新）。この項目のない行は窓の時計を更新に限っていた旧版の行 |
-| `window_ms` | `window_clock` の起点の時刻。Claude は最新の完了 turn の時刻、ほかは `updated_ms`。分からなければ `null` |
+| `window_clock` | 窓の判断に使った時計。Claude と Codex は `completed`（最新の完了 turn）、Antigravity は `updated`（更新）。この項目のない行は窓の時計を更新に限っていた旧版の行 |
+| `window_ms` | `window_clock` の起点の時刻。Claude と Codex は最新の完了 turn の時刻、Antigravity は `updated_ms`。分からなければ `null` |
 | `window_in_range` | 更新時刻が有効で、採用した時計の経過が設定の窓（`start` 以上 `end` 未満）の中か。分からなければ `false`。状態や送信の可否とは独立 |
 | `compacted` | 最後の圧縮の印が最後の実作業より新しい（まとめ後未使用）か。不明は `null` |
 | `mark_ms` | 最後の圧縮の印の時刻 |
@@ -81,7 +81,7 @@ COMPACT
 
 ## 1週間の集計
 
-最初の `tick_ms` から7日間を切り出して数えます。窓の値は設定の `start`・`end`（既定 53・59）に合わせます。
+最初の `tick_ms` から7日間を切り出して数えます。Codex の完了窓は18〜24分に固定し、それ以外の窓の値は設定の `start`・`end`（既定 53・59）に合わせます。
 
 - **窓の見逃し**：更新の時計による従来の集計で、旧版と比べるために残します。分母は、同じ `session_id`・`epoch`・`updated_ms` で窓の前（`b < start`）と上端以降（`b >= end`）の両方が見えた休みです。途中で更新された休みや、観測の始めか終わりで切れた休みは除きます。分子は、そのうち窓内を1度も見なかった休みです。分母が0なら評価できません。
 - **実効窓の見逃し**：新版が実際に使った時計による集計です。`window_clock` のある done の行（`bot_inactive` を除く）を、`provider`・`session_id`・`epoch`・`window_clock`・`window_ms` の組ごとにまとめ、`at_ms − window_ms` が設定の窓の前・中・後のどれかを求めます。分母は前と上端以降の両方が見えた組、分子はそのうち窓内を1度も見なかった組です。更新だけが進んでも Claude の組は分かれないので、従来の集計では除かれる、更新をまたいだ見逃しも数えます。窓内の行が下記の役割・本人入力、先頭・呼び出し、日次上限の保留だけだった組は見逃しに数えず、「窓内の保留だけ」として別に数えます。
@@ -106,7 +106,8 @@ start_min = float(os.environ.get("START", 53))
 end_min = float(os.environ.get("END", 59))
 HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit",
          "worker_unknown", "dispatch_unknown", "role_unknown", "role_changed",
-         "recent_input", "input_unknown")
+         "recent_input", "input_unknown", "codex_pending", "codex_cache_streak",
+         "codex_evidence", "cost_over", "cost_unknown_streak", "cost_clock")
 spells = collections.defaultdict(set)
 windows = collections.defaultdict(set)
 counts = collections.Counter()
@@ -134,8 +135,9 @@ with open(sys.argv[1], encoding="utf-8") as f:
             counts[r["action"], r["control"], r["effective"]] += 1
         if r["in_window"]:
             counts[r["action"], r["safety"]] += 1
-        if (r["c"] is not None and start_min <= r["c"] < end_min
-                and r["b"] is not None and r["b"] < start_min):
+        lower, upper = (18, 24) if r.get("provider") == "codex" and r.get("window_clock") == "completed" else (start_min, end_min)
+        if (r["c"] is not None and lower <= r["c"] < upper
+                and r["b"] is not None and r["b"] < lower):
             counts["完了時計だけ窓内"] += 1
         if "window_clock" not in r:
             counts["旧行"] += 1
@@ -149,7 +151,8 @@ with open(sys.argv[1], encoding="utf-8") as f:
         age = (r["at_ms"] - w) / 60000
         key = r["provider"], r["session_id"], r["epoch"], r["window_clock"], w
         held = r["reason"] in HOLDS
-        windows[key].add("pre" if age < start_min else "post" if age >= end_min
+        lower, upper = (18, 24) if key[0] == "codex" and key[3] == "completed" else (start_min, end_min)
+        windows[key].add("pre" if age < lower else "post" if age >= upper
                          else "held" if held else "in")
 full = [s for s in spells.values() if {"pre", "post"} <= s]
 print("見逃し / 通過", sum("in" not in s for s in full), "/", len(full))
@@ -276,8 +279,10 @@ for r in decisions:
     key = r.get("provider"), r.get("session_id"), r["epoch"], r["window_clock"], w
     held = r.get("reason") in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit",
          "worker_unknown", "dispatch_unknown", "role_unknown", "role_changed",
-         "recent_input", "input_unknown")
-    windows[key].add("pre" if age < start_min else "post" if age >= end_min
+         "recent_input", "input_unknown", "codex_pending", "codex_cache_streak",
+         "codex_evidence", "cost_over", "cost_unknown_streak", "cost_clock")
+    lower, upper = (18, 24) if key[0] == "codex" and key[3] == "completed" else (start_min, end_min)
+    windows[key].add("pre" if age < lower else "post" if age >= upper
                      else "held" if held else "in")
 order = sorted(ticks)
 pairs = list(zip(order, order[1:]))
@@ -419,7 +424,7 @@ JSONL
 
 1件でも止めるもの：
 
-- 同じ窓への二重送信（同じ更新か、Claude の同じ完了 turn への2回目の送信。更新だけが変わった再送を含む）
+- 同じ窓への二重送信（同じ更新か、Claude と Codex の同じ完了 turn への2回目の送信。更新だけが変わった再送を含む）
 - `done` 以外、または抑止中の会話への送信（`prefix_changed`・`prefix_unknown` で保留した会話を含む）
 - 送信の直前60秒以内の本人の入力（同じ世代の user の入力で、`typedBy.by` が host/device のものの `observedAt`）
 - 起こしの応答による道具の使用や外部への送信
@@ -444,14 +449,42 @@ JSONL
 
 ## 週次費用の読み方
 
-[README の導入手順](../README.md#5-週次費用のジョブを登録する)に従い、別ジョブの最終終了値、手動の `--weekly-cost`、台帳の報告と停止行を毎週照合します。巡回の記録を集計した前節の数値とは別です。Claude の予約時刻で UTC 月曜0時から翌月曜0時未満までをまとめます。初回の予約週は `partial=true` で、導入前の予約は含みません。
+[README の導入手順](../README.md#5-週次費用のジョブを登録する)に従い、別ジョブの最終終了値、手動の `--weekly-cost`、台帳の報告と停止行を毎週照合します。巡回の記録を集計した前節の数値とは別です。提供元別に予約時刻で UTC 月曜0時から翌月曜0時未満までをまとめます。初回の予約週は `partial=true` で、導入前の予約は含みません。
 
 - `reservations` は日次枠を使った件数です。`measured` は配送を対応付けた件数、`undelivered` は未配送を確認できた件数、`unknown` は比較できない件数です。`race` や `failed` でも専用の完了ターンがあれば数えます。非 queued の操作で終端まで新しい入力・要求・応答がなく、遅延配送や未対応の記録もないと確認できたものだけをゼロにします。日次の枠は返しません。
-- `wake` は起こしの全要求の換算額で、`tokens` はモデルごとに通常入力、5分作成、1時間作成、読取、出力の順です。`saved` は防げたと仮定した再読の換算額です。ともに1単位は10⁻⁸米ドル相当です。[固定単価と算例](specs/cost/design.md#d3-比較の単位と反実仮想)で検算します。契約上の請求額は別に確認します。
-- `chains` は連なりの数です。前の実利用の最後の要求から次の実利用の最初の要求まで60分以上、各隣接差は60分未満で、モデルも同じ場合に限り、既存部分と各読取の最小量を `saved_tokens` に一度足します。圧縮や失効、期限内利用なしでは便益ゼロです。同じ先頭が続く仮定で通常入力と読取の単価差を使うため、共有や先頭の置換で過大にも過小にもなります。因果効果を証明できません。
+- `wake` は起こしの全要求の換算額で、`tokens` は Claude ではモデルごとに通常入力、5分作成、1時間作成、読取、出力の順です。`saved` は防げたと仮定した再読の換算額です。ともに1単位は10⁻⁸米ドル相当です。[固定単価と算例](specs/cost/design.md#d3-比較の単位と反実仮想)で検算します。契約上の請求額は別に確認します。
+- `chains` は連なりの数です。Claude では前の実利用の最後の要求から次の実利用の最初の要求まで60分以上、各隣接差は60分未満で、モデルも同じ場合に限り、既存部分と各読取の最小量を `saved_tokens` に一度足します。圧縮や失効、期限内利用なしでは便益ゼロです。同じ先頭が続く仮定で通常入力と読取の単価差を使うため、共有や先頭の置換で過大にも過小にもなります。因果効果を証明できません。
 - `crossing` は週越し件数です。費用は各予約週、便益は最終の起こしの予約週に寄るので、先行週が超過しやすくなります。利用だけが翌週なら便益は旧週に残ります。
 - `unknown` の週は金額と token 内訳が null です。`reasons` の incomplete は未決着・資料不足、invalid は不正値や帰属の重複、source は会話データベースの読取失敗です。従来のターン ID から UUID が得られない場合や、相乗り・保留中の入力を区別できない場合は、会話の世代、操作と完了ターン、対応する記録の形式と欠落をローカルで調べます。識別子や本文を報告に写しません。変わり得る不足には週末から24時間まで待ち、確定後の遅着では再計算しません。
 - 未集計や単発欠測では継続します。`cost_late` は初回の遅延検知時刻です。観測待ちもあり得るので未実行と決めつけず、登録・終了値・最古の open を確認します。超過または連続する2暦週の欠測で停止し、後の正常週でも自動解除しません。同額は手動判断です。調査と再開は README の「停止後の再開」に従います。
+
+## Codex の初週報告
+
+2026年12月23日に報告します。未導入なら「未開始」、有効化後7日未満なら「暫定」とし、7日経過後に補完します。初週後も記録は続きます。外部の有効化記録を失った場合は起点不明と明記します。
+
+`sqlite3 -readonly "$HOME/.local/state/cache-keeper/keeper.sqlite3"` で `.parameter init` の後、`.parameter set :start_ms 1800000000000` と `.parameter set :as_of 1800086400000` の例を、記録した有効化時刻と集計時刻（ともに UTC Unix ミリ秒）に置き換えて実行します。予約時刻の上端を含めず、状態は実行時点の値です。遅着・解除で変わるため暫定出力も保全します。
+
+```sql
+SELECT a.cost_ms,coalesce(w.state,'missing'),w.first_input,w.first_cached,
+       w.input_sum,w.cached_sum,w.decided_ms,w.stop,w.resumed_ms
+FROM attempts a LEFT JOIN codex_wakes w USING(session_id,epoch,updated_ms)
+WHERE a.provider='codex' AND a.cost_ms>=:start_ms
+  AND a.cost_ms<min(:as_of,:start_ms+604800000) ORDER BY a.cost_ms;
+SELECT count(*),count(CASE WHEN state='hit' THEN 1 END),
+       count(CASE WHEN state='miss' THEN 1 END),
+       count(CASE WHEN state='unknown' OR state IS NULL THEN 1 END),
+       avg(CASE state WHEN 'hit' THEN 1.0 WHEN 'miss' THEN 0.0 END)
+FROM attempts LEFT JOIN codex_wakes USING(session_id,epoch,updated_ms)
+WHERE provider='codex' AND cost_ms>=:start_ms
+  AND cost_ms<min(:as_of,:start_ms+604800000);
+SELECT week,status,reservations,stop,resumed_ms,report FROM cost_weeks
+WHERE provider='codex' AND week+604800000>:start_ms
+  AND week<min(:as_of,:start_ms+604800000) ORDER BY week;
+```
+
+各回の初回と合計の入力・読取、状態、停止・解除、件数、欠測、命中率と週次の確定状況を報告します。公開時は識別子や本文を出しません。命中率は hit ÷ (hit + miss)、分母ゼロの NULL は算出不能です。初回読取ゼロが miss で、後続の読取では覆りません。未配送確認済みは undelivered、証拠待ちは pending、10分以上経った最初の照合でも不明なら unknown です。missing は台帳欠落で調査が必要です。miss と unknown が会話をまたいで連続2回なら停止し、hit で連続数を戻し、undelivered は飛ばします。遅着は週次に使い、安全判定を変更しません。
+
+週次は初週と重なる暦週全体です。予約履歴があれば `--weekly-cost` の Claude 報告に `codex` が加わります。片側の pending・error でも他方を確認します。終了値は設定不正64、障害1、超過・欠測2、待ち75、正常0の順に優先します。`codex-astra-30m-v1` の tokens は standard（入力272,000以下）と long（超過）ごとの総入力・読取・書込・出力です。全要求を[固定価格](specs/codex-send/design.md#d5-提供元別の週次比較)で評価します。便益は実利用間が30分以上かつ各隣接差が30分未満のときだけ、前の最終入力と途中の全読取と次の初回読取の最小量に、次の通常単価と読取単価の差を掛けます。料金も保持期間も仮説です。
 
 ## Codex の手動測定
 
