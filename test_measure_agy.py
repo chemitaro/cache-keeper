@@ -114,3 +114,73 @@ class Measurement(unittest.TestCase):
         self.conn.execute("CREATE TABLE journal_items(session_id)")
         with self.assertRaises(sqlite3.DatabaseError):
             measure_agy.measure(self.home)
+
+    def test_ignored_rows_preserve_pair(self):
+        self.decision()
+        self.decision(provider="claude", type="future")
+        self.item(1, 10)
+        kinds = ["message", "tool-call", "bot-item-note", "status", "diff", "agent-start",
+                 "automation-saved", "approval", "question", "new", "other", None]
+        for ordinal, kind in enumerate(kinds, 2):
+            self.item(ordinal, None, kind=kind)
+        self.item(25, 300010.0)
+        result = measure_agy.measure(self.home)
+        self.assertEqual(result["known_items"], 9)
+        self.assertEqual(result["unknown_items"], 3)
+        self.assertEqual(result["unknown_stage"], 1)
+        self.assertEqual(result["pairs"], 1)
+        self.assertEqual(result["bands"][2], dict(minutes=5, pairs=1, sessions=1, at_least=1))
+
+    def test_invalid_order_excludes_whole_generation(self):
+        for epoch, invalid in enumerate((1, None, "3", 3.5, 3.0)):
+            self.decision(epoch=str(epoch))
+            for ordinal, time in ((1, 1), (2, 2), (invalid, 3)):
+                self.item(ordinal, time, epoch=str(epoch))
+        result = measure_agy.measure(self.home)
+        self.assertEqual(result["turns"], 15)
+        self.assertEqual(result["pairs"], 0)
+        self.assertEqual(result["invalid_order"], 5)
+
+    def test_breaks_and_recovery(self):
+        self.decision()
+        times = [100, 100.0, 50, 51]
+        for value in (None, 1.5, "123", 0, -1, 2**53, float("inf")):
+            times.extend([value, 2**53 - 2, float(2**53 - 1)])
+        for ordinal, time in reversed(list(enumerate(times))):
+            self.item(ordinal, time)
+        result = measure_agy.measure(self.home)
+        self.assertEqual(result["invalid_time"], 7)
+        self.assertEqual(result["non_increasing"], 2)
+        self.assertEqual(result["pairs"], 8)
+        self.assertEqual(result["bands"][0]["pairs"], 8)
+
+    def test_all_boundaries(self):
+        edges = [0, 1, 5, 10, 15, 30, 45, 53, 59, 60, 90, 120, 360, 720, 1440]
+        self.decision()
+        time = 1
+        self.item(0, time)
+        for i, minutes in enumerate(edges[1:]):
+            for offset in (-1, 0, 1):
+                time += minutes * 60000 + offset
+                self.item(3 * i + offset + 2, time)
+        result = measure_agy.measure(self.home)
+        self.assertEqual([b["minutes"] for b in result["bands"]], edges)
+        self.assertEqual([b["pairs"] for b in result["bands"]], [1] + [3] * 13 + [2])
+        self.assertEqual([b["at_least"] for b in result["bands"]], [42] + list(range(41, 1, -3)))
+
+    def test_example_and_distinct_sessions(self):
+        self.decision()
+        for i, minutes in enumerate([0, 5, 64, 1504]):
+            self.item(i, 1 + minutes * 60000)
+        result = measure_agy.measure(self.home)
+        bands = {b["minutes"]: b for b in result["bands"]}
+        self.assertEqual([bands[m]["pairs"] for m in (5, 59, 1440)], [1, 1, 1])
+        self.assertEqual([bands[m]["at_least"] for m in (5, 60)], [3, 1])
+        for session in ("sample", "second", "single"):
+            self.decision(session, "two")
+            self.item(1, 100000000, session, "two")
+            if session != "single":
+                self.item(2, 100300000, session, "two")
+        result = measure_agy.measure(self.home)
+        self.assertEqual(result["pairs"], 5)
+        self.assertEqual(result["bands"][2]["sessions"], 2)
