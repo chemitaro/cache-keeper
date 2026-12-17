@@ -51,7 +51,9 @@ Claude の窓は最新の完了ターンからの時計で決めます（後述�
 python3 -B measure_codex.py
 ```
 
-既定の判断記録、Orca の DB 本体と Codex の利用通知を読み、終了値0で JSON を1件表示します。`assumptions.send` が false であること、`counts.files` と `counts.pairs`、欠測、`insufficient` を確認し、[評価手引き](docs/evaluation.md#codex-の手動測定)で間隔と費用を比較してください。通知間隔から実際の失効時刻や請求額は確定できません。終了値1は入力・集計失敗、2は引数誤りです。
+既定の判断記録、Orca の DB 本体と Codex の利用通知を読み、終了値0で JSON を1件表示します。`assumptions.send` が false であること、`counts.files` と `counts.pairs`、`insufficient` を確認し、[評価手引き](docs/evaluation.md#codex-の手動測定)で間隔と費用を比較してください。通知間隔から実際の失効時刻や請求額は確定できません。終了値1は入力・集計失敗、2は引数誤りです。
+
+`counts.skipped_types` は種類を判別できた未知の行数です。前の通知と時刻は保持します。`counts.missing` は種類が判別できない、または必須部分が壊れていて前値を消した行数です。利用量は `event_msg` の `token_count` だけから取ります。`token_usage_record` は同じ利用を二重に数えるおそれがあるため読み飛ばします。
 
 測定は毎回全件を読み直します。常駐せず、再実行をやめれば停止できます。設定変更、台帳更新、外部通信、未確定照会、送信、圧縮は行いません。巡回の判断が `wake` でも Codex への送信は無効です。
 

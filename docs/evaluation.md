@@ -464,7 +464,10 @@ JSONL
 1. `~/.local/state/cache-keeper/stage1.jsonl` の全期間から、全役割の Codex chat の会話と世代を重複なく数えます。`unknown_epoch` は世代不明の行数、`ambiguous_pairs` は他社と重なる組数、`targets` はこれらを除いた組数です。terminal は対象外です。
 2. `~/Library/Application Support/Orca/agent-session-domain.db` の表示対象の root message で照合します。`invalid_threads` は形式不正、`ambiguous_threads` は複数の組に属するスレッド数、`unmapped` は有効な一意の対応がない対象組数です。本文列は取得しません。`wal` が true なら副ファイルが存在します。読むのはチェックポイント済みの本体だけで、追加や削除が未反映の可能性があります。強制チェックポイントは行いません。
 3. `~/.codex/sessions/YYYY/MM/DD/` の対応する rollout を使います。`missing_files` と `duplicate_files` は通常ファイルがないスレッド数と、複製や別名があるスレッド数です。`files` は採用ファイル数です。各ファイルを開いた時点まで読み、本文はデコードしません。追記だけを想定し、判断記録と利用通知の改行前の末尾は `unfinished` に数えます。
-4. `missing` は形式不明や計数・時刻不正で前値を消した行数、`repeated` は時計を進めなかった再通知数、`breaks` は同時刻・逆順や累計差不一致で基準を取り直した回数です。`pairs` は同一ファイルで隣接して時刻が増え、6計数の累計差が後の1回分と一致した組数です。記録されない要求や別経路の更新は分かりません。
+4. `skipped_types` は採用した全ファイルで、行頭の種類を判別でき、既知の5種類（`event_msg`、`response_item`、`turn_context`、`session_meta`、`compacted`）に当たらなかった行数です。0でも表示します。これらの未知の行は前値と時刻を保って読み飛ばします。`missing` は行頭の種類を判別できない、または既知の必須部分に破損や計数・時刻の不正があり、前値を消した行数です。
+5. `repeated` は時計を進めなかった再通知数、`breaks` は同時刻・逆順や累計差不一致で基準を取り直した回数です。`pairs` は同一ファイルで隣接して時刻が増え、6計数の累計差が後の1回分と一致した組数です。記録されない要求や別経路の更新は分かりません。
+
+利用量は `event_msg` の `token_count` だけから取ります。`token_usage_record` は同じ利用と重なるため、二重計上を避けて補完にも使いません。例えば0秒と2秒の連続した利用通知の間に `token_usage_record` と `world_state` が各1行あれば、`skipped_types` は2、`missing` は0で、2秒の1組を採ります。間に種類の欠けた行もあれば、`missing` が1増え、この組は採りません。
 
 `insufficient` が `no_targets`、`no_files`、`no_pairs` なら、それぞれ対象、採用ファイル、有効な隣接組がありません。空の表を失効と解釈しません。引数誤りは終了値2、入力欠落、アクセス拒否、DB 本体の変化、判断記録の途中の不正 JSON などは終了値1で集計を返しません。
 

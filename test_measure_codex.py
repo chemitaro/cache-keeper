@@ -166,6 +166,7 @@ class Inputs(unittest.TestCase):
         data = json.loads(result.stdout)
         self.assertEqual(set(data), {"counts", "assumptions", "tables", "markers", "insufficient"})
         self.assertEqual(data["counts"]["pairs"], 1)
+        self.assertEqual(data["counts"]["skipped_types"], 0)
         self.assertEqual(data["counts"]["unfinished"], 2)
         self.assertFalse(data["assumptions"]["send"])
         self.assertEqual(data["tables"]["at_least_1024"][0]["costs"]["30m"]["wake"]["total"],
@@ -175,12 +176,39 @@ class Inputs(unittest.TestCase):
         self.assertEqual(self.command().stdout, result.stdout)
         self.assertEqual(before, snapshot())
 
+        skip = noise.replace(b"response_item", b"future_kind")
+        self.rollout(1).write_bytes(event(0, USE) + skip + noise + event(1, multiple(2)) + b"private")
+        self.rollout(2).write_bytes(skip * 2 + event(2, multiple(3)))
+        before = snapshot()
+        result = self.command()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertNotIn("future_kind", result.stdout)
+        self.assertNotIn("private", result.stdout)
+        data["counts"]["skipped_types"] = 3
+        self.assertEqual(json.loads(result.stdout), data)
+        self.assertEqual(before, snapshot())
+
+    def test_only_unknown_types(self):
+        self.record()
+        self.link(1)
+        skip = b'{"timestamp":"2026-01-01T00:00:01.000Z","type":"world_state"}\n'
+        self.rollout(1).write_bytes(skip * 2 + skip.rstrip())
+        result = self.command()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        data = json.loads(result.stdout)
+        self.assertEqual(data["insufficient"], "no_pairs")
+        counts = data["counts"]
+        self.assertEqual(counts["skipped_types"], 2)
+        self.assertEqual(counts["unfinished"], 1)
+        self.assertEqual(counts["missing"], 0)
+
     def test_empty_and_errors(self):
         for reason in ("no_targets", "no_files", "no_pairs"):
             result = self.command()
             self.assertEqual((result.returncode, result.stderr), (0, ""))
             data = json.loads(result.stdout)
             self.assertEqual(data["insufficient"], reason)
+            self.assertEqual(data["counts"]["skipped_types"], 0)
             self.assertFalse(any(data["markers"].values()))
             if reason == "no_targets":
                 self.record()

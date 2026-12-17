@@ -281,7 +281,7 @@ def costs(prior, i, c, w, retention):
 
 def report(home):
     files, counts = select_inputs(home)
-    counts.update(missing=0, repeated=0, breaks=0, pairs=0)
+    counts.update(missing=0, skipped_types=0, repeated=0, breaks=0, pairs=0)
 
     def observations():
         for path, session in files.items():
