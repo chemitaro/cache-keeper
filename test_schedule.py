@@ -90,13 +90,13 @@ class Budget(Fixture):
         self.assertEqual((cli.calls, cli.elapsed_ns), (13, 182_000_000_000))
 
     def test_send_preflight_and_wait_recovery(self):
-        pages = 253
+        pages = 251
 
         def run(argv, **kwargs):
             nonlocal pages
             args = tuple(argv[1:-3])
             if args[1] == "worker-list":
-                pages -= 1
+                pages = max(0, pages - 1)
                 return self.response(dict(workers=[], scope=dict(source="all"),
                                           nextCursor=str(pages) if pages else None))
             if args[1] == "send":
@@ -117,7 +117,7 @@ class Budget(Fixture):
             return self.response(self.cli(*args))
 
         self.run_cli.side_effect = run
-        for pages in (253, 252):
+        for pages in (251, 250):  # two more reads before the final agent list
             with self.assertRaises(k.BudgetExhausted):
                 k.tick(self.root, self.state, ENABLED, k.Cli(), lambda: NOW)
             if not self.rows("sends"):
@@ -264,6 +264,36 @@ class Batch(Fixture):
         self.assertEqual(self.periodic(ENABLED, submit), 2)
         self.assertEqual(len(sent), 10)
         self.assertEqual([r["result"] for r in self.observations()], ["unknown"] * 10 + ["limit"])
+
+    def test_holds_leave_ten_slots_for_later_candidates(self):
+        for i in range(12):
+            sid = str(i)
+            self.agents.append(dict(self.agent, orcaSessionId=sid))
+            self.db.execute("insert into journal_chat_state values (?,?)", (sid, EPOCH))
+            self.db.execute("""insert into journal_items select ?,epoch,item_id,kind,
+                message_role,root,hidden,turn_completed_at,payload_json,sequence
+                from journal_items where session_id=?""", (sid, SID))
+        for sid, payload in [(SID, "{"), ("0", json.dumps(
+                dict(body=dict(typedBy=dict(by="host")), observedAt=NOW)))]:
+            self.db.execute("""insert into journal_items values
+                (?,?,'input','message','user',1,0,null,?,1)""", (sid, EPOCH, payload))
+        self.db.commit()
+
+        def submit(*args):
+            if args[1] == "send":
+                self.calls.append(args)
+                raise TimeoutError
+            if args[1] == "worker-list" and sum(c[1] == "worker-list" for c in self.calls) == 3:
+                self.calls.append(args)
+                raise OSError
+            return self.cli(*args)
+
+        self.assertEqual(self.periodic(ENABLED, submit), 2)
+        self.assertEqual([r["reason"] for r in self.rows()[:3]],
+                         ["input_unknown", "recent_input", "role_unknown"])
+        self.assertEqual([r["session_id"] for r in self.rows("attempts")], list(map(str, range(2, 12))))
+        self.assertEqual(self.rows("cost_weeks")[0]["reservations"], 10)
+        self.assertEqual(sum(c[1] == "send" for c in self.calls), 10)
 
     def test_partial_batch_on_budget_and_no_transaction_during_read(self):
         self.agents.append(dict(self.agent, orcaSessionId="second"))
@@ -494,7 +524,7 @@ class Daemon(Fixture):
         self.assertEqual(self.invoke(wait, "--config", str(self.config)), 0)
         events = self.events()
         self.assertEqual([e["exit_code"] for e in events[1::2]], [2, 2, 64, 2])
-        self.assertEqual([e["cli_calls"] for e in events[1::2]], [5, 4, 0, 4])
+        self.assertEqual([e["cli_calls"] for e in events[1::2]], [7, 4, 0, 4])
         self.assertEqual(sum(a[1] == "send" for a in self.calls), 1)
         self.assertEqual([r["hint"] for r in self.observations()], [None, True, True])
         self.assertNotIn("SECRET", str(events) + sys.stderr.getvalue())

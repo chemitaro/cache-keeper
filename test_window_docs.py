@@ -9,7 +9,9 @@ from pathlib import Path
 FOLDER = Path(__file__).resolve().parent
 MINUTE = 60000
 ORIGIN = 100 * MINUTE
-HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit")
+HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit",
+         "worker_unknown", "dispatch_unknown", "role_unknown", "role_changed",
+         "recent_input", "input_unknown")
 
 
 def block(path, opener, closer):
@@ -136,6 +138,14 @@ class EvaluationScripts(unittest.TestCase):
 
 class Readme(unittest.TestCase):
     text = (FOLDER / "README.md").read_text(encoding="utf-8")
+
+    def test_reservation_holds(self):
+        guide = (FOLDER / "docs/evaluation.md").read_text(encoding="utf-8")
+        for text in (self.text, guide):
+            for reason in HOLDS:
+                self.assertIn(f"`{reason}`", text)
+            for term in ("60,000", "下書き", "待ち行列", "--now"):
+                self.assertIn(term, text)
 
     def test_daily_queries(self):
         sql = block("README.md", "sqlite3 -readonly keeper.sqlite3 <<'SQL'\n", "\nSQL\n")

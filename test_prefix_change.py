@@ -777,6 +777,7 @@ class Patrol(PrefixFixture):
         row = self.observations()[-1]
         self.assertEqual((row["streak"], row["warning"], row["safety"]),
                          (26, "unavailable", "worker_unknown"))
+        self.assertEqual((row["reason"], row["effective"]), ("worker_unknown", "none"))
         self.assertFalse(self.rows("window_attempts"))
 
     def test_legacy_update_can_expire_independently(self):

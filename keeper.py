@@ -128,7 +128,8 @@ def turns(db, sid, epoch):
     return db.execute(
         """
         SELECT t.item_id, t.turn_completed_at,
-               json_extract(u.payload_json,'$.body.command.name')='compact'
+               CASE WHEN json_valid(u.payload_json)
+                    THEN json_extract(u.payload_json,'$.body.command.name')='compact' END
         FROM journal_items t LEFT JOIN journal_items u
           ON u.session_id=t.session_id AND u.epoch=t.epoch
           AND u.item_id=json_extract(t.payload_json,'$.body.userItemId')
@@ -177,6 +178,7 @@ def history(log, db, sid, epoch, now, chat):
     elif isinstance(mark[0], (int, float)) and 0 < mark[0] <= now:
         chat.mark_ms = mark[0]
         chat.compacted = work_ms is None or mark[0] > work_ms
+    return work_ms
 
 
 def safe(age):
@@ -781,6 +783,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                     warning = "unavailable"
                     inventory = {}
             problem = roles(org, inventory, a, chat)
+            if claude and warning == "unavailable" and not problem:
+                problem = "worker_unknown"
             if warning == "rechecked":
                 warning = (
                     "live_worker"
@@ -830,6 +834,9 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 result = unresolved[0]
                 exit_code = 2
             control, effective = controls(window, choice, config)
+            if claude and problem and effective == "wake":
+                choice = Decision("none", problem)
+                effective = "none"
             safety = "ok" if safe(chat.completed) else "unsafe_c"
             if warning == "unavailable":
                 safety = "worker_unknown"
@@ -872,7 +879,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                                 config,
                                 clock,
                                 check,
-                                chat.latest,
+                                org, sid in bots, chat.latest,
                                 claude_dir,
                                 claude_json,
                                 api, settings_history, (str(root), sid, epoch), proof,
@@ -885,7 +892,9 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                         exit_code = 2
                     if result in ("prefix_changed", "prefix_unknown", "api_unknown",
                                   "api_expired", "daily_limit", "cost_over",
-                                  "cost_unknown_streak", "cost_clock"):
+                                  "cost_unknown_streak", "cost_clock", "role_changed",
+                                  "role_unknown", "worker_unknown", "dispatch_unknown",
+                                  "recent_input", "input_unknown"):
                         choice = Decision("none", result)
                         effective = "none"
                         result = "observe"
@@ -963,6 +972,7 @@ def workers(cli):
         cursor = info.get("nextCursor")
         if (
             page["scope"]["source"] != "all"
+            or page.get("truncated") or info.get("truncated") or page.get("unreachable")
             or (info.get("hasMore") and not cursor)
             or any(
                 not cursor or not w.endswith("Follow page.nextCursor with --cursor.")
@@ -971,6 +981,8 @@ def workers(cli):
         ):
             raise ValueError("incomplete workers")
         for w in page["workers"]:
+            if w["dispatchId"] in found:
+                raise ValueError("duplicate dispatch")
             found[w["dispatchId"]] = w
         if not cursor:
             return found
@@ -1016,16 +1028,15 @@ def roles(org, active, a, chat):
         (chat.sid,),
     ):
         w = active.get(dispatch)
-        if not w or w["runId"] != run or w["dispatchStatus"] != "dispatched":
+        if not w or w.get("runId") != run or w.get("dispatchStatus") != "dispatched":
             problem = "worker_unknown"
             continue
-        projection = w["projection"]
-        if projection["liveness"]["verdict"] == "exited":
+        projection = w.get("projection")
+        liveness = projection.get("liveness") if isinstance(projection, dict) else None
+        verdict = liveness.get("verdict") if isinstance(liveness, dict) else None
+        if verdict == "exited":
             continue
-        if (
-            projection["outcome"] != "in_progress"
-            or projection["liveness"]["verdict"] != "live"
-        ):
+        if verdict != "live" or projection.get("outcome") != "in_progress":
             problem = "worker_unknown"
             continue
         chat.parent = True
@@ -1044,15 +1055,27 @@ def roles(org, active, a, chat):
     return problem
 
 
+def bot_inventory(page, key):
+    if any(part.get(field) for part in (page, page.get("page", {}))
+           for field in ("unreachable", "truncated", "hasMore", "nextCursor")):
+        raise ValueError("incomplete bot inventory")
+    if not isinstance(page[key], list):
+        raise ValueError("invalid bot inventory")
+    return page[key]
+
+
 def bot_chats(cli):
-    page = cli("bot", "list")
-    if page.get("unreachable"):
-        raise ValueError("bot inventory")
+    names = set()
     result = {}
-    for bot in page["bots"]:
-        for c in cli("bot", "chats", "--bot", bot["name"])["chats"]:
-            if c["id"] in result:
-                raise ValueError("duplicate chat")
+    for bot in bot_inventory(cli("bot", "list"), "bots"):
+        name = bot["name"]
+        if not isinstance(name, str) or not name or name in names or type(bot["paused"]) is not bool:
+            raise ValueError("invalid bot")
+        names.add(name)
+        for c in bot_inventory(cli("bot", "chats", "--bot", name), "chats"):
+            if (not isinstance(c["id"], str) or not c["id"] or c["id"] in result
+                    or type(c["home"]) is not bool or type(c["closed"]) is not bool):
+                raise ValueError("invalid bot chat")
             result[c["id"]] = (c["home"], c["closed"] or bot["paused"])
     return result
 
@@ -1116,6 +1139,42 @@ def week_start(ms):
     return ms - (ms - 4 * DAY_MS) % WEEK
 
 
+def input_hold(db, sid, epoch, now, send_ms):
+    if now < send_ms:
+        return "input_unknown"
+    # Return only a classification and numeric timestamps, never message contents.
+    query = """
+        SELECT CASE
+            WHEN NOT json_valid(payload_json) THEN 'unknown'
+            WHEN json_type(payload_json) IS NOT 'object'
+              OR coalesce(json_type(payload_json, '$.body'), 'object') != 'object' THEN 'unknown'
+            WHEN coalesce(json_type(payload_json, '$.body.typedBy'), 'null') = 'null' THEN 'auto'
+            WHEN json_type(payload_json, '$.body.typedBy.by') IS NOT 'text'
+              OR trim(json_extract(payload_json, '$.body.typedBy.by')) = '' THEN 'unknown'
+            WHEN json_extract(payload_json, '$.body.typedBy.by') IN ('host','device') THEN 'human'
+            ELSE 'other' END,
+            CASE WHEN json_valid(payload_json) THEN
+                CASE WHEN json_type(payload_json, '$.observedAt') IN ('integer','real')
+                     THEN json_extract(payload_json, '$.observedAt') END
+            END
+        FROM journal_items WHERE session_id=? AND epoch=?
+          AND kind='message' AND message_role='user'"""
+    hold = None
+    try:
+        with closing(db.execute(query, (sid, epoch))) as rows:
+            for source, observed in rows:
+                if source == "unknown":
+                    return "input_unknown"
+                if source == "human":
+                    if observed is None or not math.isfinite(observed) or not 0 < observed <= now:
+                        return "input_unknown"
+                    if now - observed <= MINUTE:
+                        hold = "recent_input"
+    except sqlite3.Error:
+        return "input_unknown"
+    return hold
+
+
 def send(
     log,
     db,
@@ -1125,7 +1184,9 @@ def send(
     config,
     clock,
     check,
-    previous=None,
+    org,
+    was_bot,
+    previous,
     claude_dir=None,
     claude_json=None,
     previous_api=None,
@@ -1135,13 +1196,19 @@ def send(
 ):
     worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
-    fresh = cli("agent", "list")
-    matches = [v for v in fresh["agents"] if v.get("orcaSessionId") == sid]
+    try:
+        active = workers(cli)
+        bots = bot_chats(cli)
+        fresh = cli("agent", "list")
+        matches = [v for v in fresh["agents"] if v.get("orcaSessionId") == sid]
+        truncated = fresh["truncated"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "role_unknown"
     generation = db.execute(
         "select epoch from journal_chat_state where session_id=?", (sid,)
     ).fetchone()
     if (
-        fresh["truncated"]
+        truncated is not False
         or len(matches) != 1
         or generation != (epoch,)
         or type(matches[0].get("updatedAt")) is not int
@@ -1155,12 +1222,24 @@ def send(
         return "changed"
     key = (sid, epoch, a["updatedAt"])
     start = config.get("start", 53)
-    latest = turns(db, sid, epoch).fetchone()
-    if previous is not None and (not latest or latest[:2] != previous):
+    if was_bot and sid not in bots:
+        return "role_unknown"
+    chat = Chat(sid, "done", None)
+    chat.home, chat.paused = bots.get(sid, (False, False))
+    chat.always = sid in config.get("always", [])
+    chat.exclude = sid in config.get("exclude", [])
+    try:
+        problem = roles(org, active, matches[0], chat)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        return "role_unknown"
+    inspected = clock()
+    work_ms = history(log, db, sid, epoch, inspected, chat)
+    latest = chat.latest
+    if not latest or latest != previous:
         return "changed"
     if a["agent"] == "claude":
         hold, api, _ = check_prefix(
-            latest, worktree, clock(), claude_dir, claude_json,
+            latest, worktree, inspected, claude_dir, claude_json,
             settings_history, scope, previous_proof,
         )
         if hold:
@@ -1186,6 +1265,13 @@ def send(
             return hold
         if api != previous_api:
             return "api_unknown"
+    if problem:
+        return problem
+    chat.age = age
+    chat.work = (now - work_ms) / MINUTE if work_ms is not None else None
+    choice = decide(chat, start, config.get("idle", 180), config.get("end", 59))
+    if controls(chat, choice, config)[1] != "wake":
+        return "role_changed"
     if isinstance(cli, Cli):
         cli.available()
     day = now // DAY_MS
@@ -1208,6 +1294,9 @@ def send(
         ).fetchone()[0]
         if used >= DAILY_LIMIT:
             return "daily_limit"
+        hold = input_hold(db, sid, epoch, clock(), now)
+        if hold:
+            return hold
         log.execute(
             """insert into attempts(session_id,epoch,updated_ms,result,quota_day,cost_ms,cost_anchor)
                values(?,?,?,'unknown',?,?,?)""", (*key, day, now, latest[0]),
