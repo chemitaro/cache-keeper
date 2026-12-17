@@ -223,7 +223,7 @@ class Changes(PrefixFixture):
             self.work / ".mcp.json",
         ):
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
+            path.write_text("{}")
             self.boundary(path)
 
     def test_excluded_files(self):
@@ -272,7 +272,7 @@ class Changes(PrefixFixture):
         os.utime(parent, ns=(START, START), follow_symlinks=False)
         link = target / "settings.json"
         source = self.root / "file"
-        source.touch()
+        source.write_text("{}")
         os.utime(source, ns=(START, START))
         link.symlink_to(source)
         self.boundary(link)
@@ -283,7 +283,7 @@ class Changes(PrefixFixture):
         link.unlink()
         link.symlink_to(link)
         self.assertEqual(self.check(), "prefix_unknown")
-        (self.claude / "settings.json").touch()
+        (self.claude / "settings.json").write_text("{}")
         self.assertEqual(self.check(), "prefix_changed")
 
     def test_shape_advances_time_but_last_instructions_select_directory(self):
@@ -366,6 +366,110 @@ class Changes(PrefixFixture):
 ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
 
 
+class Settings(PrefixFixture):
+    def setUp(self):
+        super().setUp()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.mark["cwd"] = str(self.work)
+        self.agent["worktreeId"] = "example::" + str(self.work)
+        self.cache = k.SettingsHistory()
+        self.file = self.claude / "settings.json"
+        self.write(self.mark, self.request, self.answer)
+
+    def inspect_settings(self, epoch=EPOCH):
+        return k.check_prefix((ITEM, UPDATED), self.agent["worktreeId"], NOW,
+                              self.claude, self.user, self.cache, ("root", SID, epoch))[0]
+
+    def save(self, data, ns=START):
+        self.file.write_text(data)
+        os.utime(self.file, ns=(ns, ns))
+
+    def test_four_positions_and_sticky_changes(self):
+        for base in (self.claude, self.work / ".claude"):
+            base.mkdir(exist_ok=True)
+            for name in ("settings.json", "settings.local.json"):
+                self.file = base / name
+                for data in ('{"permissions":{}}', '{"tools":[]}', '{"mcpServers":{}}',
+                             '{"spinnerTipsEnabled":1}', '{"x":[2,1]}', '{"x":[true,2]}',
+                             '{"x":[1.0,2]}', '{"x":[1.00000000000000001,2]}', '{}'):
+                    with self.subTest(path=name, data=data):
+                        self.cache.clear()
+                        self.save('{"x":[1,2]}')
+                        self.assertIsNone(self.inspect_settings())
+                        self.save('{"spinnerTipsEnabled":true,"x":[1,2]}', START + 1)
+                        self.assertIsNone(self.inspect_settings())
+                        self.save(data, START + 1)
+                        self.assertEqual(self.inspect_settings(), "prefix_changed")
+                        self.save(data, START - 1)
+                        self.assertEqual(self.inspect_settings(), "prefix_changed")
+                self.file.unlink()
+                self.assertEqual(self.inspect_settings(), "prefix_changed")
+                self.save('{}')
+                self.assertEqual(self.inspect_settings(), "prefix_changed")
+                self.file.unlink()
+
+    def test_invalid_or_replaced_does_not_erase_history(self):
+        self.save('{}')
+        self.assertIsNone(self.inspect_settings())
+        for data in ('', '{', '[]', '{"x":{"a":1,"a":2}}', '{"x":NaN}', '{"x":Infinity}'):
+            self.save(data)
+            self.assertEqual(self.inspect_settings(), "prefix_unknown")
+        self.save('{}', START + 2)
+        original = json.load
+
+        def replace(stream, **options):
+            data = original(stream, **options)
+            self.file.unlink()
+            self.save('{"new":1}', START + 2)
+            return data
+
+        with patch("json.load", replace):
+            self.assertEqual(self.inspect_settings(), "prefix_unknown")
+        self.save('{}', START + 3)
+        self.assertIsNone(self.inspect_settings())
+        other = self.claude / "settings.local.json"
+        other.write_text("bad")
+        self.save('{"new":1}')
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+        other.unlink()
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+
+    def test_link_switch_and_parent_removal(self):
+        target = self.root / "target"
+        target.write_text("{}")
+        os.utime(target, ns=(START, START))
+        self.save("{}")
+        self.assertIsNone(self.inspect_settings())
+        self.file.unlink()
+        self.file.symlink_to(target)
+        os.utime(self.file, ns=(START, START), follow_symlinks=False)
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+        self.assertIsNone(self.inspect_settings("fresh"))
+        self.file.unlink()
+        self.save("{}")
+        self.assertEqual(self.inspect_settings("fresh"), "prefix_changed")
+        parent = self.work / ".claude"
+        parent.mkdir()
+        self.file = parent / "settings.json"
+        self.save("{}")
+        self.assertIsNone(self.inspect_settings("parent"))
+        self.file.unlink()
+        parent.rmdir()
+        self.assertEqual(self.inspect_settings("parent"), "prefix_changed")
+
+    def test_recent_epochs_and_eviction(self):
+        self.save('{}')
+        self.assertIsNone(self.inspect_settings())
+        self.save('{}', START + 1)
+        for epoch in range(255):
+            self.assertEqual(self.inspect_settings(epoch), "prefix_changed")
+        self.assertIsNone(self.inspect_settings())
+        for epoch in range(255, 511):
+            self.assertEqual(self.inspect_settings(epoch), "prefix_changed")
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+
+
 class Patrol(PrefixFixture):
     def held(self, reason="prefix_changed", control=None, checked_at=None):
         row = self.observations()[-1]
@@ -393,7 +497,7 @@ class Patrol(PrefixFixture):
             self.mark, attachment=dict(type="instructions", reason="session_start")
         )
         settings = self.claude / "settings.json"
-        settings.touch()
+        settings.write_text("{}")
         os.utime(settings, ns=(START, START + 1))
         self.write(
             initial, dict(self.mark, timestamp="2023-11-14T22:13:21Z"), self.shape,
@@ -545,7 +649,7 @@ class Patrol(PrefixFixture):
     def test_size_and_modes(self):
         self.write(self.mark, self.shape)
         settings = self.claude / "settings.json"
-        settings.touch()
+        settings.write_text("{}")
         os.utime(settings, ns=(START, 1_700_000_002_000_000_001))
         for size in (100, 500000):
             with self.db:
@@ -576,10 +680,11 @@ class Patrol(PrefixFixture):
     def test_late_change_and_missing(self):
         settings = self.claude / "settings.json"
         self.write(self.mark, self.shape, self.request, self.answer)
-        settings.touch()
+        settings.write_text("{}")
         os.utime(settings, ns=(START, START + 1))
 
         def update():
+            settings.write_text('{"tools":[]}')
             os.utime(settings, ns=(START, 1_700_000_002_000_000_001))
 
         self.recheck(update)
@@ -633,7 +738,7 @@ class Patrol(PrefixFixture):
 
     def test_controls_roles_and_safety(self):
         self.agent["updatedAt"] += 14 * 60000
-        (self.claude / "settings.json").touch()
+        (self.claude / "settings.json").write_text("{}")
         self.bots = [dict(name="bot", paused=False)]
         for options in ({}, ENABLED):
             self.tick(**options)
@@ -755,7 +860,7 @@ class Patrol(PrefixFixture):
 
     def test_restart_and_duplicate(self):
         settings = self.claude / "settings.json"
-        settings.touch()
+        settings.write_text("{}")
         os.utime(settings, ns=(START, START + 1))
         self.write(
             self.mark,
@@ -778,7 +883,7 @@ class Patrol(PrefixFixture):
         self.assertEqual(len(self.rows("attempts")), 1)
 
     def test_late_hold_preserves_budget(self):
-        self.check_budget(lambda: (self.claude / "settings.json").touch(), "prefix_changed")
+        self.check_budget(lambda: (self.claude / "settings.json").write_text("{}"), "prefix_changed")
 
     def test_late_api_hold_preserves_budget(self):
         self.check_budget(lambda: self.write(self.mark, self.request), "api_unknown")
@@ -881,6 +986,29 @@ class Command(PrefixFixture):
         super().setUp()
         self.config = self.root / "config.json"
         self.config.write_text("{}")
+
+    def test_daemon_resaves_and_switch(self):
+        args = k.argparse.Namespace(config=self.config, orca_dir=self.root, orca_cli="fake",
+                                    claude_dir=None, claude_json=None)
+        events = k.ScheduleLog(args, self.state, lambda: NOW)
+        settings = self.claude / "settings.json"
+        settings.write_text('{"x":1,"y":[true,2]}')
+        os.utime(settings, ns=(START, START))
+        self.state.mkdir(mode=0o700)
+        with patch.object(k.Cli, "__call__", lambda _, *cmd: self.cli(*cmd)):
+            events.run(NOW, NOW)
+            self.assertEqual(self.rows()[-1]["action"], "wake")
+            settings.write_text('{"y": [true,2], "spinnerTipsEnabled":false, "x":1}')
+            events.run(NOW, NOW)
+            self.assertEqual(self.rows()[-1]["action"], "wake")
+            self.assertEqual(self.invoke(), 0)
+            self.assertEqual(self.rows()[-1]["reason"], "prefix_changed")
+            self.config.write_text('{"prefix_recheck":false}')
+            events.run(NOW, NOW)
+            self.config.write_text("{}")
+            events.run(NOW, NOW)
+            self.assertEqual([r["reason"] for r in self.rows()[-2:]], ["prefix_changed"] * 2)
+            self.assertEqual(len(self.rows()), 5)
 
     def test_independent_defaults_and_overrides(self):
         self.user.write_text('{"mcpServers":{"test":"private-input"}}')

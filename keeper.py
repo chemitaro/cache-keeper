@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -368,6 +370,61 @@ def has_mcp(path, cwd):
     return bool(global_servers or local_servers)
 
 
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).digest()
+
+
+def unique_object(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+
+def canonical(value):
+    # JSON arrays and number lexemes (tuples) must never collide.
+    if isinstance(value, list):
+        return ["array", [canonical(x) for x in value]]
+    if isinstance(value, dict):
+        return {key: canonical(x) for key, x in value.items()}
+    return value
+
+
+def settings_digest(path, before):
+    def number(token):
+        return ("number", token)
+
+    with regular_reader(path) as stream:
+        if fingerprint(os.fstat(stream.fileno())) != before:
+            raise ValueError
+        data = mapping(json.load(stream, object_pairs_hook=unique_object,
+                                 parse_int=number, parse_float=number,
+                                 parse_constant=reject_nonfinite))
+        if fingerprint(os.fstat(stream.fileno())) != before or fingerprint(path.lstat()) != before:
+            raise ValueError
+    if type(data.get("spinnerTipsEnabled")) is bool:
+        del data["spinnerTipsEnabled"]
+    return digest(canonical(data))
+
+
+class Setting(NamedTuple):
+    content: bytes | None
+    mtime: int
+    changed: int
+    linked: bool = False
+    blocked: bool = False
+
+
+class SettingsHistory(OrderedDict):
+    def entry(self, key):
+        if key not in self:
+            self[key] = [None] * 4
+            if len(self) > 256:
+                self.popitem(last=False)
+        self.move_to_end(key)
+        return self[key]
+
+
 class PrefixScan:
     def __init__(self, start):
         self.start = start
@@ -399,19 +456,82 @@ class PrefixScan:
             return False
 
 
-def prefix_changes(start, directory, user):
+def optional_stat(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def observe_setting(old, content, mtime, linked, start, now):
+    if old is None:
+        return Setting(content, mtime, mtime, linked)
+    blocked = old.blocked or old.linked != linked or (old.content is not None and content is None)
+    changed = old.changed
+    if content != old.content:
+        changed = max(changed, mtime)
+        if mtime <= old.mtime or mtime <= start:
+            changed = max(changed, now * 1_000_000, start + 1)
+    return Setting(content, mtime, changed, linked, blocked)
+
+
+def prefix_changes(start, directory, user, entries=None, now=None):
     if not isinstance(start, PrefixStart):
         return start
     scan = PrefixScan(start)
     cwd = Path(start.cwd)
+    pending = []
     scan.inspect(user, mcp=True)
-    for base in (directory, cwd / ".claude"):
-        if scan.inspect(base, directory=True):
-            for name in ("settings.json", "settings.local.json"):
-                scan.inspect(base / name)
+    for index, base in enumerate((directory, cwd / ".claude")):
+        present = scan.inspect(base, directory=True)
+        for offset, name in enumerate(("settings.json", "settings.local.json")):
+            path = base / name
+            if entries is None:
+                if present:
+                    scan.inspect(path)
+                continue
+            try:
+                parents = (base,) if index == 0 else (cwd, base)
+                infos = [optional_stat(parent) for parent in parents]
+                if present != (infos[-1] is not None):
+                    raise ValueError
+                info = optional_stat(path)
+                linked = any(x and stat.S_ISLNK(x.st_mode) for x in [*infos, info])
+                before = fingerprint(info) if info else None
+                if linked:
+                    if info and not scan.inspect(path):
+                        continue
+                    content = None
+                else:
+                    if info and not stat.S_ISREG(info.st_mode):
+                        raise ValueError
+                    content = settings_digest(path, before) if info else None
+                slot = 2 * index + offset
+                new = observe_setting(entries[slot], content, info.st_mtime_ns if info else 0,
+                                      linked, start.ns, now)
+                pending.append((slot, path, before, parents, infos, new))
+            except PREFIX_ERRORS:
+                scan.unknown = True
+        if present:
             scan.inspect(base, directory=True, required=True)
     scan.inspect(cwd / ".mcp.json")
     scan.inspect(cwd, directory=True, required=True)
+    for slot, path, before, parents, infos, new in pending:
+        try:
+            after = optional_stat(path)
+            if (fingerprint(after) if after else None) != before:
+                raise ValueError
+            for parent, info in zip(parents, infos):
+                current = optional_stat(parent)
+                if (current is None) != (info is None) or (
+                    info and not os.path.samestat(info, current)
+                ):
+                    raise ValueError
+            entries[slot] = new
+            if new.blocked or (not new.linked and new.changed > start.ns):
+                scan.changed = True
+        except PREFIX_ERRORS:
+            scan.unknown = True
     if scan.changed:
         return "prefix_changed"
     if scan.unknown:
@@ -419,11 +539,15 @@ def prefix_changes(start, directory, user):
     return None
 
 
-def check_prefix(latest, worktree, now, claude_dir, claude_json):
+def check_prefix(latest, worktree, now, claude_dir, claude_json, settings_history=None, scope=None):
     directory = claude_dir or Path.home() / ".claude"
     user = claude_json or Path.home() / ".claude.json"
     start, api = launch_evidence(latest, worktree, directory, now)
-    return prefix_changes(start, directory, user), api
+    entries = None
+    if settings_history is not None and isinstance(start, PrefixStart):
+        uid = latest[0].split(":")[2].lower()
+        entries = settings_history.entry(digest([scope, str(directory), str(user), uid, start]))
+    return prefix_changes(start, directory, user, entries, now), api
 
 
 def api_hold(api, completed, now, updated, config):
@@ -469,7 +593,12 @@ def private_state(state):
 
 
 def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
-         scheduled_ms=None, tick_ms=None):
+         scheduled_ms=None, tick_ms=None, settings_history=None):
+    if settings_history is None:
+        settings_history = SettingsHistory()
+    if not config.get("prefix_recheck", True):
+        settings_history.clear()
+        settings_history = None
     if tick_ms is None:
         tick_ms = clock()
     private_state(state)
@@ -602,7 +731,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
             sending = False
             if effective == "wake" and safety == "ok" and a["agent"] == "claude":
                 hold, api = check_prefix(
-                    chat.latest, a.get("worktreeId"), now, claude_dir, claude_json
+                    chat.latest, a.get("worktreeId"), now, claude_dir, claude_json,
+                    settings_history, (str(root), sid, epoch),
                 )
                 hold = hold or api_hold(api, chat.latest[1], now, updated, config)
                 if hold:
@@ -634,7 +764,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                             chat.latest,
                             claude_dir,
                             claude_json,
-                            api,
+                            api, settings_history, (str(root), sid, epoch),
                         )
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                         result = "unknown"
@@ -880,6 +1010,8 @@ def send(
     claude_dir=None,
     claude_json=None,
     previous_api=None,
+    settings_history=None,
+    scope=None,
 ):
     worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
@@ -907,7 +1039,7 @@ def send(
     if previous is not None and (not latest or latest[:2] != previous):
         return "changed"
     if a["agent"] == "claude":
-        hold, api = check_prefix(latest, worktree, clock(), claude_dir, claude_json)
+        hold, api = check_prefix(latest, worktree, clock(), claude_dir, claude_json, settings_history, scope)
         if hold:
             return hold
     now = clock()
@@ -982,6 +1114,7 @@ def load_config(path):
     config = json.loads(path.read_text()) if path else {}
     if not isinstance(config, dict) or set(config) - {
         "send",
+        "prefix_recheck",
         "owner_log_ready",
         "verified",
         "start",
@@ -992,7 +1125,7 @@ def load_config(path):
         "exclude",
     }:
         raise ValueError
-    for key in ("send", "owner_log_ready"):
+    for key in ("send", "owner_log_ready", "prefix_recheck"):
         if type(config.get(key, False)) is not bool:
             raise ValueError
     for key in ("verified", "always", "exclude"):
@@ -1122,6 +1255,7 @@ def absolute_path(value):
 
 class ScheduleLog:
     def __init__(self, args, state, clock):
+        self.settings_history = SettingsHistory()
         self.args = args
         self.state = state
         self.clock = clock
@@ -1138,7 +1272,7 @@ class ScheduleLog:
         times = dict(scheduled_ms=scheduled_ms, tick_ms=tick_ms)
         self.write("start", **times)
         cli = Cli(self.args.orca_cli)
-        code = run_once(self.args, self.state, cli, self.clock, **times)
+        code = run_once(self.args, self.state, cli, self.clock, settings_history=self.settings_history, **times)
         end = self.clock()
         duration = time.monotonic_ns() - start
         self.write(
