@@ -4,8 +4,10 @@ from bisect import bisect_right
 from contextlib import closing
 import json
 import os
+from pathlib import Path
 import sqlite3
 import stat
+import sys
 
 
 def reject_constant(_):
@@ -49,8 +51,6 @@ def targets(path, counts):
 VISIBLE = "session_id=? AND epoch=? AND root=1 AND hidden=0"
 TURNS = f"""SELECT ordinal, turn_completed_at FROM journal_items
             WHERE {VISIBLE} AND kind='turn' ORDER BY ordinal"""
-
-
 OTHER_ITEMS = f"""
     SELECT count(*), count(CASE WHEN kind IN (
         'message', 'tool-call', 'bot-item-note', 'status', 'diff', 'agent-start',
@@ -108,6 +108,8 @@ def measure(home):
     before = fingerprint(db)
     counts["wal"] = has_wal(db)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+        # Only numeric values are usable. Even malformed TEXT counts as invalid.
+        conn.text_factory = bytes
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA temp_store=MEMORY")
         if not keys:
@@ -132,3 +134,24 @@ def measure(home):
         band.update(sessions=len(ids), at_least=counts["pairs"])
     counts["bands"] = bands
     return counts
+
+
+def main():
+    if len(sys.argv) != 1:
+        print("usage: python3 -B measure_agy.py", file=sys.stderr)
+        return 2
+    try:
+        result = measure(Path.home())
+    except (OSError, ValueError, sqlite3.Error, OverflowError, RuntimeError):
+        print("measure_agy: input unavailable", file=sys.stderr)
+        return 1
+    result.update(clock="turn_completed_at", usage_status="unavailable", send_enabled=False,
+                  api_gap=None, input_tokens=None, cached_tokens=None, lifetime=None,
+                  wake_cost=None, reread_cost=None, savings=None, benefit=None,
+                  recommended_window=None)
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
