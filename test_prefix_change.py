@@ -223,7 +223,7 @@ class Changes(PrefixFixture):
             self.work / ".mcp.json",
         ):
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
+            path.write_text("{}")
             self.boundary(path)
 
     def test_excluded_files(self):
@@ -272,7 +272,7 @@ class Changes(PrefixFixture):
         os.utime(parent, ns=(START, START), follow_symlinks=False)
         link = target / "settings.json"
         source = self.root / "file"
-        source.touch()
+        source.write_text("{}")
         os.utime(source, ns=(START, START))
         link.symlink_to(source)
         self.boundary(link)
@@ -283,7 +283,7 @@ class Changes(PrefixFixture):
         link.unlink()
         link.symlink_to(link)
         self.assertEqual(self.check(), "prefix_unknown")
-        (self.claude / "settings.json").touch()
+        (self.claude / "settings.json").write_text("{}")
         self.assertEqual(self.check(), "prefix_changed")
 
     def test_shape_advances_time_but_last_instructions_select_directory(self):
@@ -366,6 +366,110 @@ class Changes(PrefixFixture):
 ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
 
 
+class Settings(PrefixFixture):
+    def setUp(self):
+        super().setUp()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.mark["cwd"] = str(self.work)
+        self.agent["worktreeId"] = "example::" + str(self.work)
+        self.cache = k.SettingsHistory()
+        self.file = self.claude / "settings.json"
+        self.write(self.mark, self.request, self.answer)
+
+    def inspect_settings(self, epoch=EPOCH):
+        return k.check_prefix((ITEM, UPDATED), self.agent["worktreeId"], NOW,
+                              self.claude, self.user, self.cache, ("root", SID, epoch))[0]
+
+    def save(self, data, ns=START):
+        self.file.write_text(data)
+        os.utime(self.file, ns=(ns, ns))
+
+    def test_four_positions_and_sticky_changes(self):
+        for base in (self.claude, self.work / ".claude"):
+            base.mkdir(exist_ok=True)
+            for name in ("settings.json", "settings.local.json"):
+                self.file = base / name
+                for data in ('{"permissions":{}}', '{"tools":[]}', '{"mcpServers":{}}',
+                             '{"spinnerTipsEnabled":1}', '{"x":[2,1]}', '{"x":[true,2]}',
+                             '{"x":[1.0,2]}', '{"x":[1.00000000000000001,2]}', '{}'):
+                    with self.subTest(path=name, data=data):
+                        self.cache.clear()
+                        self.save('{"x":[1,2]}')
+                        self.assertIsNone(self.inspect_settings())
+                        self.save('{"spinnerTipsEnabled":true,"x":[1,2]}', START + 1)
+                        self.assertIsNone(self.inspect_settings())
+                        self.save(data, START + 1)
+                        self.assertEqual(self.inspect_settings(), "prefix_changed")
+                        self.save(data, START - 1)
+                        self.assertEqual(self.inspect_settings(), "prefix_changed")
+                self.file.unlink()
+                self.assertEqual(self.inspect_settings(), "prefix_changed")
+                self.save('{}')
+                self.assertEqual(self.inspect_settings(), "prefix_changed")
+                self.file.unlink()
+
+    def test_invalid_or_replaced_does_not_erase_history(self):
+        self.save('{}')
+        self.assertIsNone(self.inspect_settings())
+        for data in ('', '{', '[]', '{"x":{"a":1,"a":2}}', '{"x":NaN}', '{"x":Infinity}'):
+            self.save(data)
+            self.assertEqual(self.inspect_settings(), "prefix_unknown")
+        self.save('{}', START + 2)
+        original = json.load
+
+        def replace(stream, **options):
+            data = original(stream, **options)
+            self.file.unlink()
+            self.save('{"new":1}', START + 2)
+            return data
+
+        with patch("json.load", replace):
+            self.assertEqual(self.inspect_settings(), "prefix_unknown")
+        self.save('{}', START + 3)
+        self.assertIsNone(self.inspect_settings())
+        other = self.claude / "settings.local.json"
+        other.write_text("bad")
+        self.save('{"new":1}')
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+        other.unlink()
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+
+    def test_link_switch_and_parent_removal(self):
+        target = self.root / "target"
+        target.write_text("{}")
+        os.utime(target, ns=(START, START))
+        self.save("{}")
+        self.assertIsNone(self.inspect_settings())
+        self.file.unlink()
+        self.file.symlink_to(target)
+        os.utime(self.file, ns=(START, START), follow_symlinks=False)
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+        self.assertIsNone(self.inspect_settings("fresh"))
+        self.file.unlink()
+        self.save("{}")
+        self.assertEqual(self.inspect_settings("fresh"), "prefix_changed")
+        parent = self.work / ".claude"
+        parent.mkdir()
+        self.file = parent / "settings.json"
+        self.save("{}")
+        self.assertIsNone(self.inspect_settings("parent"))
+        self.file.unlink()
+        parent.rmdir()
+        self.assertEqual(self.inspect_settings("parent"), "prefix_changed")
+
+    def test_recent_epochs_and_eviction(self):
+        self.save('{}')
+        self.assertIsNone(self.inspect_settings())
+        self.save('{}', START + 1)
+        for epoch in range(255):
+            self.assertEqual(self.inspect_settings(epoch), "prefix_changed")
+        self.assertIsNone(self.inspect_settings())
+        for epoch in range(255, 511):
+            self.assertEqual(self.inspect_settings(epoch), "prefix_changed")
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+
+
 class Patrol(PrefixFixture):
     def held(self, reason="prefix_changed", control=None, checked_at=None):
         row = self.observations()[-1]
@@ -388,12 +492,197 @@ class Patrol(PrefixFixture):
         self.assertFalse(self.rows("sends"))
         self.assertFalse(any(call[:2] == ("agent", "send") for call in self.calls))
 
+    def reread(self, read=90, write=9, tokens=1):
+        return dict(self.answer, message={"usage": dict(
+            cache_read_input_tokens=read, cache_creation_input_tokens=write,
+            input_tokens=tokens)})
+
+    def change_settings(self, ns=START + 1):
+        path = self.claude / "settings.json"
+        path.write_text('{"idleCompaction":true}')
+        os.utime(path, ns=(ns, ns))
+        return path
+
+    def test_reread_threshold(self):
+        self.change_settings()
+        for read, write, tokens, action in (
+            (90, 9, 1, "wake"), (89, 9, 1, "none"), (0, 0, 0, "none"),
+            (1, 0, 0, "wake"), (90, -1, 1, "none"), (True, 0, 0, "none"),
+            (90, False, 1, "none"), (90, 9, None, "none"), (90, 9, 1.0, "none"),
+        ):
+            self.write(self.mark, self.request, self.reread(read, write, tokens))
+            self.assertEqual(self.tick(always=[SID]), 0)
+            self.assertEqual(self.rows()[-1]["action"], action)
+            if action == "none":
+                self.held(control="always")
+        self.write(self.mark, self.request, self.reread())
+        self.tick(prefix_recheck=False)
+        self.held()
+
+    def test_latest_reread_only(self):
+        self.change_settings()
+        good = self.reread()
+        newer = dict(self.request, timestamp=stamp(UPDATED - 500))
+        weak = self.reread(89)
+        cache = k.SettingsHistory()
+
+        def patrol():
+            self.assertEqual(k.tick(self.root, self.state, {}, self.cli, lambda: NOW,
+                                    settings_history=cache), 0)
+
+        self.write(self.mark, self.request, good)
+        patrol()
+        self.assertEqual(self.rows()[-1]["action"], "wake")
+        with self.path.open("a") as stream:
+            for row in (weak, newer, weak):
+                print(json.dumps(row), file=stream)
+        patrol()
+        self.held()
+        for rows in (
+            (self.request, good, good), (self.request, weak, good),
+            (self.request, good, newer), (self.request, good, self.request, good),
+            (newer, weak, self.request, good), (self.request, dict(good, isSidechain=0)),
+            (dict(self.request, isSidechain="false"), good),
+            (self.request, dict(good, sessionId="other")),
+            (self.request, dict(good, isSidechain=True)),
+            (self.request, dict(good, timestamp=stamp(UPDATED + 1))),
+            (self.request, dict(good, timestamp=stamp(UPDATED - 1001))),
+            (self.request, self.answer),
+        ):
+            with self.subTest(rows=rows):
+                self.write(self.mark, *rows)
+                patrol()
+                self.held()
+        self.write(self.mark, self.request, weak, newer, good,
+                   dict(weak, sessionId="other"), dict(weak, isSidechain=True))
+        patrol()
+        self.assertEqual(self.rows()[-1]["action"], "wake")
+
+    def test_reread_rechecked_before_reservation(self):
+        settings = self.change_settings()
+        self.write(self.mark, self.request, self.reread())
+        self.recheck(lambda: self.write(self.mark, self.request, self.reread(91)))
+        self.held("prefix_unknown")
+        self.recheck(lambda: self.write(self.mark, self.request, self.reread(89)))
+        self.held()
+        self.write(self.mark, self.request, self.reread())
+        self.recheck(lambda: self.write(self.mark, self.shape, self.request, self.reread()))
+        self.held("prefix_changed")
+        self.write(self.mark, self.request, self.reread())
+
+        def change():
+            settings.write_text('{"tools":[]}')
+            os.utime(settings, ns=(START, START + 2))
+
+        self.recheck(change)
+        self.held()
+
+    def test_four_conversations(self):
+        def ms(day, time):
+            return k.timestamp_ns(f"2033-05-{day}T{time}Z") // 1_000_000
+
+        for index, (day, time, first, read, write) in enumerate((
+            (17, "20:02", 70000, 84000, 3200),
+            (17, "14:05", 96000, 111000, 2400),
+            (17, "20:24", 121000, 142000, 1800),
+            (18, "03:20", 144000, 163000, 3000),
+        )):
+            mark = dict(self.mark, timestamp=stamp(ms(day, time)))
+            earlier = []
+            if index == 3:
+                earlier = [dict(self.request, timestamp=stamp(ms(18, "08:46:00"))),
+                           dict(self.reread(96000, 1000, 100), timestamp=stamp(ms(18, "08:46:10")))]
+            series = [mark, *earlier]
+            for time, hits, writes, expected in (
+                ("08:55:00", 13383, first, "none"), ("08:55:30", read, write, "wake")
+            ):
+                request = ms(18, time)
+                completed = request + 10000
+                series.extend([dict(self.request, timestamp=stamp(request)),
+                               dict(self.reread(hits, writes, 100), timestamp=stamp(completed))])
+                self.write(*series)
+                self.agent["updatedAt"] = completed
+                with self.db:
+                    self.db.execute("update journal_items set turn_completed_at=?", (completed,))
+                for known in (False, True):
+                    with self.subTest(index=index, known=known, time=time):
+                        history = k.SettingsHistory()
+
+                        def run(at):
+                            code = k.tick(self.root, self.state, {}, self.cli, lambda: ms(18, at),
+                                          settings_history=history)
+                            self.assertEqual(code, 0)
+                            return self.rows()[-1]["action"]
+
+                        if known:
+                            path = self.claude / "settings.json"
+                            path.write_text('{"idleCompaction":false}')
+                            os.utime(path, ns=(START, START))
+                            self.assertEqual(run("09:50"), "wake")
+                        self.change_settings(ms(18, "08:40:38") * 1_000_000)
+                        self.assertEqual(run("09:50"), expected)
+                        if expected == "none":
+                            self.held()
+                        history.clear()
+                        with patch.object(self, "state", self.root / f"late-{index}-{writes}-{known}"):
+                            self.assertEqual(run("10:20"), "cold")
+                            self.assertEqual(self.rows()[-1]["reason"], "outside_window")
+                            self.assertFalse(self.rows("attempts"))
+
+    def test_reread_time_and_other_holds(self):
+        self.write(self.mark, self.request, self.reread())
+        ns = (UPDATED - 1000) * 1_000_000
+        for offset, action in ((1, "none"), (0, "none"), (-1, "wake")):
+            self.change_settings(ns + offset)
+            self.tick()
+            self.assertEqual(self.rows()[-1]["action"], action)
+        self.change_settings()
+        boundary = NOW - 60 * 60000
+        self.write(self.mark, dict(self.request, timestamp=stamp(boundary)), self.reread())
+        self.tick()
+        self.held()
+        self.write(self.mark, dict(self.request, timestamp=stamp(boundary + 1)), self.reread())
+        self.tick()
+        self.assertEqual(self.rows()[-1]["action"], "wake")
+        other = self.claude / "settings.local.json"
+        other.write_text("bad")
+        mcp = self.root / ".mcp.json"
+        mcp.write_text("{}")
+        self.tick(**ENABLED)
+        self.held()
+        mcp.unlink()
+        self.tick(**ENABLED)
+        self.held("prefix_unknown")
+        other.unlink()
+        self.user.write_text('{"mcpServers":{"demo":{}}}')
+        self.tick(**ENABLED)
+        self.held()
+
+    def test_reread_send_and_duplicate(self):
+        self.change_settings()
+        self.write(self.mark, self.request, self.reread())
+        self.cli = self.submit
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assertEqual(self.rows()[-1]["result"], "sent")
+        with self.db:
+            self.db.execute("update journal_items set hidden=1 where item_id='ping'")
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assertEqual(self.rows()[-1]["result"], "duplicate")
+        for table in ("attempts", "window_attempts", "sends"):
+            self.assertEqual(len(self.rows(table)), 1)
+
+    def test_late_reread_hold_preserves_budget(self):
+        self.change_settings()
+        self.write(self.mark, self.request, self.reread())
+        self.check_budget(lambda: self.write(self.mark, self.request, self.reread(91)),
+                          "prefix_unknown")
+
     def test_redraw_after_settings_before_skill_update(self):
         initial = dict(
             self.mark, attachment=dict(type="instructions", reason="session_start")
         )
         settings = self.claude / "settings.json"
-        settings.touch()
+        settings.write_text("{}")
         os.utime(settings, ns=(START, START + 1))
         self.write(
             initial, dict(self.mark, timestamp="2023-11-14T22:13:21Z"), self.shape,
@@ -545,7 +834,7 @@ class Patrol(PrefixFixture):
     def test_size_and_modes(self):
         self.write(self.mark, self.shape)
         settings = self.claude / "settings.json"
-        settings.touch()
+        settings.write_text("{}")
         os.utime(settings, ns=(START, 1_700_000_002_000_000_001))
         for size in (100, 500000):
             with self.db:
@@ -576,10 +865,11 @@ class Patrol(PrefixFixture):
     def test_late_change_and_missing(self):
         settings = self.claude / "settings.json"
         self.write(self.mark, self.shape, self.request, self.answer)
-        settings.touch()
+        settings.write_text("{}")
         os.utime(settings, ns=(START, START + 1))
 
         def update():
+            settings.write_text('{"tools":[]}')
             os.utime(settings, ns=(START, 1_700_000_002_000_000_001))
 
         self.recheck(update)
@@ -633,7 +923,7 @@ class Patrol(PrefixFixture):
 
     def test_controls_roles_and_safety(self):
         self.agent["updatedAt"] += 14 * 60000
-        (self.claude / "settings.json").touch()
+        (self.claude / "settings.json").write_text("{}")
         self.bots = [dict(name="bot", paused=False)]
         for options in ({}, ENABLED):
             self.tick(**options)
@@ -755,7 +1045,7 @@ class Patrol(PrefixFixture):
 
     def test_restart_and_duplicate(self):
         settings = self.claude / "settings.json"
-        settings.touch()
+        settings.write_text("{}")
         os.utime(settings, ns=(START, START + 1))
         self.write(
             self.mark,
@@ -778,7 +1068,7 @@ class Patrol(PrefixFixture):
         self.assertEqual(len(self.rows("attempts")), 1)
 
     def test_late_hold_preserves_budget(self):
-        self.check_budget(lambda: (self.claude / "settings.json").touch(), "prefix_changed")
+        self.check_budget(lambda: (self.claude / "settings.json").write_text("{}"), "prefix_changed")
 
     def test_late_api_hold_preserves_budget(self):
         self.check_budget(lambda: self.write(self.mark, self.request), "api_unknown")
@@ -882,6 +1172,29 @@ class Command(PrefixFixture):
         self.config = self.root / "config.json"
         self.config.write_text("{}")
 
+    def test_daemon_resaves_and_switch(self):
+        args = k.argparse.Namespace(config=self.config, orca_dir=self.root, orca_cli="fake",
+                                    claude_dir=None, claude_json=None)
+        events = k.ScheduleLog(args, self.state, lambda: NOW)
+        settings = self.claude / "settings.json"
+        settings.write_text('{"x":1,"y":[true,2]}')
+        os.utime(settings, ns=(START, START))
+        self.state.mkdir(mode=0o700)
+        with patch.object(k.Cli, "__call__", lambda _, *cmd: self.cli(*cmd)):
+            events.run(NOW, NOW)
+            self.assertEqual(self.rows()[-1]["action"], "wake")
+            settings.write_text('{"y": [true,2], "spinnerTipsEnabled":false, "x":1}')
+            events.run(NOW, NOW)
+            self.assertEqual(self.rows()[-1]["action"], "wake")
+            self.assertEqual(self.invoke(), 0)
+            self.assertEqual(self.rows()[-1]["reason"], "prefix_changed")
+            self.config.write_text('{"prefix_recheck":false}')
+            events.run(NOW, NOW)
+            self.config.write_text("{}")
+            events.run(NOW, NOW)
+            self.assertEqual([r["reason"] for r in self.rows()[-2:]], ["prefix_changed"] * 2)
+            self.assertEqual(len(self.rows()), 5)
+
     def test_independent_defaults_and_overrides(self):
         self.user.write_text('{"mcpServers":{"test":"private-input"}}')
         other = self.root / "private-input"
@@ -902,6 +1215,30 @@ class Command(PrefixFixture):
         for option in ("--claude-dir", "--claude-json"):
             self.assertEqual(self.invoke(option, "private-input"), 2)
         self.assertEqual(len(self.rows()), 5)
+
+    def test_prefix_recheck_config_and_private_outputs(self):
+        example = k.load_config(Path(k.__file__).with_name("config.example.json"))
+        self.assertIs(example.get("prefix_recheck"), True)
+        self.assertIs(example["send"], False)
+        for invalid in (0, 1, "true", None):
+            self.config.write_text(json.dumps({"prefix_recheck": invalid}))
+            self.assertEqual(self.invoke(), 64)
+        settings = self.claude / "settings.json"
+        settings.write_text('{"env":{"sample":"private-input"}}')
+        os.utime(settings, ns=(START, START + 1))
+        self.answer["message"]["usage"].update(cache_read_input_tokens=90,
+                                                cache_creation_input_tokens=9)
+        self.write(self.mark, self.request, self.answer)
+        for config, reason in (({}, "recent"), ({"prefix_recheck": False}, "prefix_changed")):
+            self.config.write_text(json.dumps(config))
+            self.assertEqual(self.invoke(), 0)
+            self.assertEqual(self.rows()[-1]["reason"], reason)
+        self.assertEqual({p.name for p in self.state.iterdir()},
+                         {"keeper.sqlite3", "tick.lock", "stage1.jsonl"})
+        with closing(sqlite3.connect(self.state / "keeper.sqlite3")) as db:
+            dump = str(list(db.iterdump())) + (self.state / "stage1.jsonl").read_text()
+        for secret in (UUID, str(self.root), "private-input", "cache_read_input_tokens"):
+            self.assertNotIn(secret.lower(), dump.lower())
 
     def test_private_inputs_and_v1(self):
         self.config.write_text(json.dumps(ENABLED))
