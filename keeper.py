@@ -161,7 +161,9 @@ def history(log, db, sid, epoch, now, chat, provider="claude"):
         if not recent:
             return
         item, end, seq = recent[0]
-        if (not item or type(end) is not int or not 0 < end <= now or seq is None
+        # Orca's REAL column also returns whole Unix milliseconds as floats.
+        whole_ms = type(end) is int or (type(end) is float and end.is_integer())
+        if (not item or not whole_ms or not 0 < end <= now or seq is None
                 or len(recent) > 1 and recent[1][2] == seq
                 or db.execute("""select 1 from journal_items where session_id=? and epoch=?
                     and root=1 and hidden=0 and kind='turn' and item_id<>?
