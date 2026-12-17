@@ -166,6 +166,7 @@ class Inputs(unittest.TestCase):
         data = json.loads(result.stdout)
         self.assertEqual(set(data), {"counts", "assumptions", "tables", "markers", "insufficient"})
         self.assertEqual(data["counts"]["pairs"], 1)
+        self.assertEqual(data["counts"]["skipped_types"], 0)
         self.assertEqual(data["counts"]["unfinished"], 2)
         self.assertFalse(data["assumptions"]["send"])
         self.assertEqual(data["tables"]["at_least_1024"][0]["costs"]["30m"]["wake"]["total"],
@@ -175,12 +176,39 @@ class Inputs(unittest.TestCase):
         self.assertEqual(self.command().stdout, result.stdout)
         self.assertEqual(before, snapshot())
 
+        skip = noise.replace(b"response_item", b"future_kind")
+        self.rollout(1).write_bytes(event(0, USE) + skip + noise + event(1, multiple(2)) + b"private")
+        self.rollout(2).write_bytes(skip * 2 + event(2, multiple(3)))
+        before = snapshot()
+        result = self.command()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertNotIn("future_kind", result.stdout)
+        self.assertNotIn("private", result.stdout)
+        data["counts"]["skipped_types"] = 3
+        self.assertEqual(json.loads(result.stdout), data)
+        self.assertEqual(before, snapshot())
+
+    def test_only_unknown_types(self):
+        self.record()
+        self.link(1)
+        skip = b'{"timestamp":"2026-01-01T00:00:01.000Z","type":"world_state"}\n'
+        self.rollout(1).write_bytes(skip * 2 + skip.rstrip())
+        result = self.command()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        data = json.loads(result.stdout)
+        self.assertEqual(data["insufficient"], "no_pairs")
+        counts = data["counts"]
+        self.assertEqual(counts["skipped_types"], 2)
+        self.assertEqual(counts["unfinished"], 1)
+        self.assertEqual(counts["missing"], 0)
+
     def test_empty_and_errors(self):
         for reason in ("no_targets", "no_files", "no_pairs"):
             result = self.command()
             self.assertEqual((result.returncode, result.stderr), (0, ""))
             data = json.loads(result.stdout)
             self.assertEqual(data["insufficient"], reason)
+            self.assertEqual(data["counts"]["skipped_types"], 0)
             self.assertFalse(any(data["markers"].values()))
             if reason == "no_targets":
                 self.record()
@@ -283,11 +311,41 @@ class Notifications(unittest.TestCase):
         self.assertEqual(list(measure.pairs(rows, counts)), [(2000, 2000, USE), (3000, 2000, USE)])
         self.assertEqual(counts, dict(repeated=1, breaks=4))
 
+    def test_unknown_types_preserve_interval(self):
+        row = event(1, multiple(2))
+        for kind in (b"unknown", b"event_msg_extra", b"Response_item", b"new-kind"):
+            with self.subTest(kind=kind):
+                counts = {}
+                rows = [event(0, USE), row.replace(b"event_msg", b"token_usage_record"),
+                        event(1, USE, ordinal=0).replace(b"event_msg", b"world_state"),
+                        row.replace(b"event_msg", kind), event(2, multiple(2))]
+                self.assertEqual(list(measure.pairs(rows, counts)), [(2000, 2000, USE)])
+                self.assertEqual(counts, {"skipped_types": 3})
+
+    def test_skips_do_not_reset_or_restore_the_baseline(self):
+        prefix = b'{"timestamp":"2026-01-01T00:00:59.000Z","type":"future"'
+        skip = prefix + b',"\xff":' + event(1, multiple(2))
+        counts = {}
+        rows = [prefix + b'}\n', event(0, USE), skip, event(1, USE), skip,
+                event(2, multiple(2)), skip, event(3, multiple(4)), b'?\n', skip,
+                event(4, multiple(5)), event(5, multiple(6)), skip]
+        self.assertEqual(list(measure.pairs(rows, counts)), [(2000, 2000, USE), (1000, 2000, USE)])
+        self.assertEqual(counts, dict(skipped_types=6, repeated=1, breaks=1, missing=1))
+
     def test_missing_splits_series(self):
         row = event(1, multiple(2))
+        prefix = b'{"timestamp":"2026-01-01T00:00:01.000Z",'
         bad = [b"?" + row, row.replace(b"01-01T", b"02-30T"),
-               row.replace(b"event_msg", b"unknown"), row.replace(b'"info"', b'"extra"'),
-               row.replace(b'"output_tokens":10,', b'')]
+               row.replace(b'"info"', b'"extra"'),
+               row.replace(b'"output_tokens":10,', b''),
+               b'{"type":"other","timestamp":"2026-01-01T00:00:01.000Z"}\n']
+        bad.extend(prefix + tail + b'\n' for tail in (
+            b'"other":1}', b'"type":""}', b'"type":1}', b'"type":"other}',
+            b'"type":"other":1}', b'"type":"a\\tb"}', b'"type":"a\tb"}',
+            b'"ordinal":01,"type":"other"}', b'"type":"event_msg"}',
+            b'"type":"event_msg","payload":{}', b'"type":"event_msg","payload":{"type":""}',
+            b'"type":"event_msg","payload":{"type":"other"!}',
+            b'"type":"event_msg","payload":{"type":"token_count"}}'))
         for values in [(0, 0, 0, 0, 0, 0), (1, 1, 1, 0, 0, 1), (1, 0, 0, 1, 2, 2),
                        (1, 0, 0, 0, 0, 2), (2**63, 0, 0, 0, 0, 2**63)]:
             bad.extend([event(1, values), event(1, multiple(2), values)])

@@ -138,13 +138,14 @@ def select_inputs(home):
     return files, counts
 
 
-# Only capture the timestamp and the two fixed numeric projections.
+# Match only the required prefixes, leaving the rest of each line opaque.
 MILLISECOND = timedelta(milliseconds=1)
+SKIPPED_TYPE = object()
 HEADER = re.compile(
     rb'{"timestamp":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z)",'
     rb'(?:"ordinal":-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?,)?'
-    rb'"type":"(?:(?:response_item|turn_context|session_meta|compacted)"|'
-    rb'event_msg","payload":{"type":"([a-zA-Z0-9_]+)")(?=[,}])')
+    rb'"type":"([^"\\\x00-\x1f]+)"(?=[,}])')
+EVENT = re.compile(rb',"payload":{"type":"([a-zA-Z0-9_]+)"(?=[,}])')
 USAGE = b"{" + b",".join(
     b'"' + name + rb'":(0|[1-9][0-9]{0,18})' for name in
     (b"input_tokens", b"cached_input_tokens", b"cache_write_input_tokens",
@@ -157,9 +158,16 @@ def project(line):
     header = HEADER.match(line)
     if not header:
         raise ValueError
-    if header[2] != b"token_count":
+    if header[2] in (b"response_item", b"turn_context", b"session_meta", b"compacted"):
         return None
-    usage = TOKEN.match(line, header.end())
+    if header[2] != b"event_msg":
+        return SKIPPED_TYPE
+    event = EVENT.match(line, header.end())
+    if not event:
+        raise ValueError
+    if event[1] != b"token_count":
+        return None
+    usage = TOKEN.match(line, event.end())
     if not usage:
         raise ValueError
     timestamp = datetime.fromisoformat(header[1][:-1].decode("ascii"))
@@ -181,6 +189,9 @@ def pairs(rows, counts):
         except ValueError:
             counts["missing"] = counts.get("missing", 0) + 1
             previous = None
+            continue
+        if current is SKIPPED_TYPE:
+            counts["skipped_types"] = counts.get("skipped_types", 0) + 1
             continue
         if current is None:
             continue
@@ -270,7 +281,7 @@ def costs(prior, i, c, w, retention):
 
 def report(home):
     files, counts = select_inputs(home)
-    counts.update(missing=0, repeated=0, breaks=0, pairs=0)
+    counts.update(missing=0, skipped_types=0, repeated=0, breaks=0, pairs=0)
 
     def observations():
         for path, session in files.items():
