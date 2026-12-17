@@ -1613,6 +1613,20 @@ def cost_request(ns, message):
 HOUR_NS = 3600 * 10**9
 
 
+def compact_costs(compact, upper, lower):
+    def price(group):
+        if not isinstance(group, (list, tuple)) or not group:
+            raise ValueError
+        return sum(cost_request(0, message).price for message in group)
+
+    try:
+        cost, next_upper, plain_lower = map(price, (compact, upper, lower))
+    except (KeyError, TypeError, ValueError):
+        return None, None, None, "cost_unknown"
+    cheaper = cost + next_upper < plain_lower
+    return cost, next_upper, plain_lower, None if cheaper else "not_cheaper"
+
+
 def benefit(chain):
     first, last = chain[0], chain[-1]
     if last.ns - first.ns < HOUR_NS:
