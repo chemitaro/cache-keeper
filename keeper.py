@@ -2167,6 +2167,235 @@ def measure_group(rows, journal, path, end, now, result):
             raise Incomplete
 
 
+# Keep the standalone -IB entry point independent of the measurement CLI.
+UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+ROLLOUT = re.compile(r"rollout-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-("
+                     + UUID + r")\.jsonl")
+
+
+def rollouts(directory, depth=0):
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if depth < 3:
+                if (re.fullmatch(r"[0-9]{4}" if depth == 0 else r"[0-9]{2}", entry.name)
+                        and entry.is_dir(follow_symlinks=False)):
+                    yield from rollouts(entry.path, depth + 1)
+            elif match := ROLLOUT.fullmatch(entry.name):
+                info = entry.stat(follow_symlinks=False)
+                yield match[1], Path(entry.path)
+
+
+HEADER = re.compile(
+    rb'{"timestamp":"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z)",'
+    rb'(?:"ordinal":-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?,)?'
+    rb'"type":"([^"\\\x00-\x1f]+)"(?=[,}])')
+EVENT = re.compile(rb',"payload":{"type":"([a-zA-Z0-9_]+)"(?=[,}])')
+USAGE = b"{" + b",".join(
+    b'"' + name + rb'":(0|[1-9][0-9]{0,18})' for name in
+    (b"input_tokens", b"cached_input_tokens", b"cache_write_input_tokens",
+     b"output_tokens", b"reasoning_output_tokens", b"total_tokens")) + b"}"
+TOKEN = re.compile(rb',"info":{"total_token_usage":' + USAGE
+                   + rb',"last_token_usage":' + USAGE + rb'(?=[,}])')
+
+
+
+START = re.compile(rb',"turn_attribution":{"turn_id":"([a-zA-Z0-9_-]+)"(?=[,}])')
+FINISH = re.compile(rb',"root_turn_id":"([a-zA-Z0-9_-]+)","turn_id":"\1"(?=[,}])')
+
+
+class CodexRequest(NamedTuple):
+    ms: int
+    i: int
+    c: int
+    w: int
+    o: int
+
+
+def codex_events(stream, now):
+    result = {}
+    active = previous = None
+    end = 0
+    for line in stream:
+        if not line.endswith(b"\n"):
+            raise Incomplete
+        head = HEADER.match(line)
+        if not head:
+            raise ValueError
+        if head[2] != b"event_msg":
+            continue
+        event = EVENT.match(line, head.end())
+        if not event or event[1] == b"turn_aborted":
+            raise ValueError
+        kind = event[1]
+        if kind not in (b"task_started", b"task_complete", b"token_count"):
+            continue
+        ms = timestamp_ns(head[1].decode("ascii")) // NS
+        if not 0 < ms <= now:
+            raise ValueError
+        if kind == b"task_started":
+            match = START.match(line, event.end())
+            if active or not match or ms < end:
+                raise ValueError
+            active = match[1].decode("ascii")
+            if active in result:
+                raise ValueError
+            start, requests = ms, []
+        elif kind == b"task_complete":
+            match = FINISH.match(line, event.end())
+            if not match or match[1].decode("ascii") != active or not requests or ms < requests[-1].ms:
+                raise ValueError
+            result[active] = (start, ms, tuple(requests))
+            end, active = ms, None
+        else:
+            usage = TOKEN.match(line, event.end())
+            if not usage:
+                raise ValueError
+            values = tuple(map(int, usage.groups()))
+            total, last = values[:6], values[6:]
+            for i, c, w, o, q, t in (total, last):
+                if not i or c+w > i or q > o or t != i+o or t >= 2**63:
+                    raise ValueError
+            if previous and previous[1:] == (total, last):
+                continue
+            prior = previous[1] if previous else (0,)*6
+            if (not active or ms < start or previous and ms <= previous[0]
+                    or tuple(x-y for x, y in zip(total, prior)) != last):
+                raise ValueError
+            requests.append(CodexRequest(ms, *last[:4]))
+            previous = ms, total, last
+    if active:
+        raise Incomplete
+    return result
+
+
+def codex_journal(db, key):
+    items = db.execute("""
+        select item_id,kind,message_role,root,hidden,turn_completed_at,
+          json_extract(payload_json,'$.body.userItemId'),
+          json_type(payload_json,'$.body.typedBy') not in ('null'),
+          json_type(payload_json,'$.body.from') not in ('null'),
+          json_extract(payload_json,'$.body.command.name')='compact',
+          json_type(payload_json,'$.body.compaction') not in ('null'),sequence,provider_turn_id
+        from journal_items where session_id=? and epoch=? and
+        (kind='turn' or (root=1 and (kind='status' or (kind='message' and message_role='user'))))
+        order by sequence""", key).fetchall()
+    messages = db.execute("""select distinct turn_item_id,codex_thread_id,codex_turn_id
+        from journal_items where session_id=? and epoch=? and root=1 and hidden=0
+        and kind='message' and (codex_thread_id is not null or codex_turn_id is not null)""",
+                          key).fetchall()
+    submissions = db.execute("""select message_id,item_id,submitted_at,queued from
+        journal_submission_attempts where session_id=? and epoch=?""", key).fetchall()
+    receipts = db.execute("""select message_id,json_object('providerItemId',
+        json_extract(payload_json,'$.providerItemId')) from journal_send_receipts
+        where session_id=? and epoch=?""", key).fetchall()
+    return items, messages, submissions, receipts
+
+
+class CodexFiles:
+    def __init__(self, directory):
+        self.directory = directory
+        self.paths = None
+        self.loaded = {}
+
+    def read(self, uid, now):
+        if self.paths is None:
+            root = self.directory / "sessions"
+            if not stat.S_ISDIR(root.lstat().st_mode):
+                raise ValueError
+            self.paths = defaultdict(list)
+            for thread, path in rollouts(root):
+                self.paths[thread].append(path)
+        if not self.paths[uid]:
+            raise Incomplete
+        path, = self.paths[uid]
+        if uid not in self.loaded:
+            before = path.lstat()
+            if before.st_nlink != 1 or not stat.S_ISREG(before.st_mode):
+                raise ValueError
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                if fingerprint(before) != fingerprint(os.fstat(stream.fileno())):
+                    raise BlockingIOError
+                events = codex_events(stream, now)
+            self.loaded[uid] = fingerprint(before), events
+        stamp, events = self.loaded[uid]
+        if fingerprint(path.lstat()) != stamp:
+            raise BlockingIOError
+        return stamp, events
+
+
+class CodexSeries:
+    def __init__(self, db, files, key, now):
+        self.db, self.files, self.key, self.now = db, files, key, now
+        self.source = codex_journal(db, key)
+        items, messages, submissions, receipts = self.source
+        self.mapping = defaultdict(set)
+        self.provider = {}
+        self.threads = set()
+        for item, thread, turn in messages:
+            self.mapping[item].add((thread, turn))
+        projected = []
+        for item, kind, role, root, hidden, done, ref, typed, origin, cmd, mark, seq, turn in items:
+            body = dict(userItemId=ref, typedBy=typed or None, **{"from": origin or None},
+                        command={"name": "compact" if cmd else None}, compaction=mark or None)
+            projected.append((item, kind, role, root, hidden, done, body, seq))
+            if kind == "turn" and root and not hidden:
+                if item in self.provider:
+                    raise ValueError
+                self.provider[item] = turn, done
+        self.journal = projected, submissions, receipts
+
+    def read(self, item):
+        if not self.mapping[item]:
+            raise Incomplete
+        (uid, turn), = self.mapping[item]
+        provider, done = self.provider[item]
+        if (not turn or turn != provider or not re.fullmatch(UUID, uid)
+                or any(other != item and (uid, turn) in pairs for other, pairs in self.mapping.items())):
+            raise ValueError
+        self.threads.add(uid)
+        stamp, events = self.files.read(uid, self.now)
+        start, end, requests = events[turn]
+        if not done or not end <= done <= self.now:
+            raise Incomplete
+        return uid, turn, stamp, start, requests
+
+    def verify(self):
+        if self.source != codex_journal(self.db, self.key):
+            raise BlockingIOError
+        for uid in self.threads:
+            owners = self.db.execute("""select distinct session_id,epoch from journal_items
+                where kind='message' and root=1 and hidden=0 and codex_thread_id=?""", (uid,))
+            if owners.fetchall() != [self.key]:
+                raise ValueError
+            self.files.read(uid, self.now)
+
+
+def codex_delivery(db, directory, a, now, files=None):
+    series = CodexSeries(db, files or CodexFiles(directory), (a["session_id"], a["epoch"]), now)
+    timeline, users, inputs, wakes, absent, marks = deliveries(
+        *series.journal, [a], a["cost_ms"]+1, now)
+    uid, anchor, _, _, _ = series.read(a["cost_anchor"])
+    if absent:
+        index, _ = absent[0]
+        events = series.files.read(uid, now)[1]
+        if index != len(timeline)-1 or next(reversed(events)) != anchor or any(
+                seq > timeline[index][3] for seq in inputs):
+            raise Incomplete
+        requests = ()
+    else:
+        tid, = wakes
+        index, = [i for i, row in enumerate(timeline) if row[0] == tid]
+        _, _, ref, seq, hidden = timeline[index]
+        (user_seq, _, _), = users[ref]
+        if hidden or [v for v in inputs if timeline[index-1][3] < v <= seq] != [user_seq]:
+            raise ValueError
+        thread, _, _, start, requests = series.read(tid)
+        if thread != uid or start < wakes[tid][1]:
+            raise ValueError
+    series.verify()
+    return requests
+
+
 def report_base(week):
     return dict(provider="claude", week=week, end=week+WEEK, rule="claude-2026-12-18",
                 unit="1e-8 USD", partial=False, reservations=0, measured=0, undelivered=0,
