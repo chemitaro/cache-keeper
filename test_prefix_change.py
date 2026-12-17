@@ -757,7 +757,7 @@ class Patrol(PrefixFixture):
             if i:
                 self.turn(str(i), UPDATED - i * 3000000)
             with sqlite3.connect(self.state / "keeper.sqlite3") as db:
-                db.execute("insert into attempts values(?,?,?,'sent',null,null,null,?)",
+                db.execute("insert into attempts(session_id,epoch,updated_ms,result,turn_id) values(?,?,?,'sent',?)",
                            (SID, EPOCH, i, item))
             if i == 24:
                 self.calls.clear()
@@ -1125,7 +1125,7 @@ class Patrol(PrefixFixture):
         self.agent["agent"] = "claude"
         with closing(k.ledger(self.state / "keeper.sqlite3")) as db, db:
             db.execute(
-                "insert into attempts values(?,?,?,'unknown','req',null,null,null)",
+                "insert into attempts(session_id,epoch,updated_ms,result,request) values(?,?,?,'unknown','req')",
                 (SID, EPOCH, UPDATED),
             )
         self.cli = self.submit
@@ -1281,7 +1281,7 @@ class Command(PrefixFixture):
                 ),
                 (
                     "attempts",
-                    "session_id epoch updated_ms result request op delivery turn_id",
+                    "session_id epoch updated_ms result request op delivery turn_id quota_day",
                     0,
                     3,
                 ),

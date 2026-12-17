@@ -74,6 +74,8 @@ def decide(chat, start=53, idle=180, end=59):
 
 
 MINUTE = 60000
+DAY_MS = 86400000
+DAILY_LIMIT = 24
 
 
 def ledger(path):
@@ -93,12 +95,14 @@ def ledger(path):
             PRIMARY KEY(session_id,epoch,message_id));
         CREATE TABLE IF NOT EXISTS attempts(
             session_id TEXT,epoch TEXT,updated_ms INTEGER,result TEXT,request TEXT,
-            op TEXT,delivery TEXT,turn_id TEXT,PRIMARY KEY(session_id,epoch,updated_ms));
+            op TEXT,delivery TEXT,turn_id TEXT,quota_day INTEGER,PRIMARY KEY(session_id,epoch,updated_ms));
         CREATE TABLE IF NOT EXISTS window_attempts(
             session_id TEXT NOT NULL, epoch TEXT NOT NULL, completed_ms NUMERIC NOT NULL,
             PRIMARY KEY(session_id,epoch,completed_ms));
         PRAGMA user_version=1;
     """)
+    if not any(column[1] == "quota_day" for column in db.execute("pragma table_info(attempts)")):
+        db.execute("alter table attempts add column quota_day INTEGER")
     return db
 
 
@@ -655,6 +659,11 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
         lock = stack.enter_context((state / "tick.lock").open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         log = stack.enter_context(closing(ledger(state / "keeper.sqlite3")))
+        # Charge undated reservations from older versions once, even on observation ticks.
+        if log.execute("select 1 from attempts where quota_day is null limit 1").fetchone():
+            with log:
+                log.execute("update attempts set quota_day=? where quota_day is null",
+                            (clock() // DAY_MS,))
         db = stack.enter_context(closing(readonly(root / "agent-session-domain.db")))
         org = stack.enter_context(closing(readonly(root / "orchestration.db")))
         records = stack.enter_context(
@@ -1118,15 +1127,25 @@ def send(
             return "api_unknown"
     if isinstance(cli, Cli):
         cli.available()
+    day = now // DAY_MS
     with log:
-        if not log.execute(
-            """insert into attempts(session_id,epoch,updated_ms,result)
-            select ?,?,?,'unknown' where not exists (
-                select 1 from window_attempts where session_id=? and epoch=? and completed_ms=?
-            ) on conflict(session_id,epoch,updated_ms) do nothing""",
+        log.execute("begin immediate")
+        if log.execute(
+            """select 1 from attempts where session_id=? and epoch=? and updated_ms=?
+               union all
+               select 1 from window_attempts where session_id=? and epoch=? and completed_ms=?""",
             (*key, sid, epoch, completed),
-        ).rowcount:
+        ).fetchone():
             return "duplicate"
+        used = log.execute(
+            "select count(*) from attempts where session_id=? and quota_day=?", (sid, day)
+        ).fetchone()[0]
+        if used >= DAILY_LIMIT:
+            return "daily_limit"
+        log.execute(
+            """insert into attempts(session_id,epoch,updated_ms,result,quota_day)
+               values(?,?,?,'unknown',?)""", (*key, day),
+        )
         log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     reply = cli(
         "agent",

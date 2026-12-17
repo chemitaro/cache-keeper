@@ -313,7 +313,7 @@ class Tick(TickFixture):
             for i in range(26):
                 self.turn(str(i), UPDATED - i * 3000000)
                 log.execute(
-                    "insert into attempts values(?,?,?,'sent',null,null,null,?)",
+                    "insert into attempts(session_id,epoch,updated_ms,result,turn_id) values(?,?,?,'sent',?)",
                     (SID, EPOCH, i, "turn:" + str(i)),
                 )
         self.calls.clear()
@@ -352,7 +352,7 @@ class Tick(TickFixture):
         self.turn("manual", NOW - 181 * 60000, human=True)
         self.turn("wake", UPDATED)
         with sqlite3.connect(self.state / "keeper.sqlite3") as log:
-            log.execute("insert into attempts values(?,?,?,'sent',null,null,null,'turn:wake')",
+            log.execute("insert into attempts(session_id,epoch,updated_ms,result,turn_id) values(?,?,?,'sent','turn:wake')",
                         (SID, EPOCH, 1))
         self.tick()
         self.assertEqual(self.rows()[-1]["action"], "sleep")
@@ -593,7 +593,8 @@ class Tick(TickFixture):
         self.tick()
         with sqlite3.connect(self.state / "keeper.sqlite3") as db:
             db.execute(
-                "insert into attempts values (?,?,?,'pending','req','op','admitted_submitted',null)",
+                "insert into attempts(session_id,epoch,updated_ms,result,request,op,delivery) "
+                "values(?,?,?,'pending','req','op','admitted_submitted')",
                 (SID, EPOCH, UPDATED),
             )
 
@@ -654,7 +655,8 @@ class Tick(TickFixture):
         self.tick()
         with sqlite3.connect(self.state / "keeper.sqlite3") as db:
             db.execute(
-                "insert into attempts values (?,?,?,'pending','req','op','admitted_submitted',null)",
+                "insert into attempts(session_id,epoch,updated_ms,result,request,op,delivery) "
+                "values(?,?,?,'pending','req','op','admitted_submitted')",
                 (SID, EPOCH, UPDATED),
             )
         self.agent["updatedAt"] = UPDATED + 1
@@ -743,6 +745,139 @@ class Tick(TickFixture):
 
 
 ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
+
+
+class DailyLimit(TickFixture):
+    def setUp(self):
+        super().setUp()
+        self.state.mkdir(mode=0o700)
+        self.path = self.state / "keeper.sqlite3"
+
+    def cli(self, *args):
+        if args[:2] == ("agent", "wait"):
+            return {}
+        return super().cli(*args)
+
+    def legacy(self, count):
+        with sqlite3.connect(self.path) as db:
+            db.execute("""create table attempts(
+                session_id text, epoch text, updated_ms integer, result text, request text,
+                op text, delivery text, turn_id text, primary key(session_id,epoch,updated_ms))""")
+            db.executemany("insert into attempts values(?, 'old', ?, ?, null,null,null,null)",
+                           [(SID, i, ("sent", "pending", "unknown", "failed", "race")[i % 5])
+                            for i in range(count)])
+
+    def test_migration_and_old_writer_after_rollback(self):
+        self.legacy(23)
+        before = self.rows("attempts")
+        self.tick(send=False)
+        rows = self.rows("attempts")
+        self.assertEqual([r.pop("quota_day") for r in rows], [23148] * 23)
+        self.assertEqual(rows, before)
+        with sqlite3.connect(self.path) as db:
+            db.execute("""insert into attempts(session_id,epoch,updated_ms,result)
+                          values(?, 'old', 23, 'unknown')""", (SID,))
+            db.execute("update attempts set result='failed' where updated_ms=23")
+            self.assertEqual(db.execute("pragma user_version").fetchone(), (1,))
+        self.assertIsNone(self.rows("attempts")[-1]["quota_day"])
+        self.now += 86400000
+        self.tick(send=False)
+        self.assertEqual([r["quota_day"] for r in self.rows("attempts")], [23148] * 23 + [23149])
+
+    def test_legacy_counts_and_interruption_at_cli_entry(self):
+        def interrupt(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                row = self.rows("attempts")[-1]
+                self.assertEqual((row["quota_day"], row["result"]), (23148, "unknown"))
+                self.assertEqual(len(self.rows("window_attempts")), 1)
+                raise SystemExit
+            return self.cli(*args)
+
+        for count in (23, 24, 25):
+            with self.subTest(count=count):
+                self.state = self.root / str(count)
+                self.state.mkdir(mode=0o700)
+                self.path = self.state / "keeper.sqlite3"
+                self.legacy(count)
+                self.calls.clear()
+                if count == 23:
+                    with self.assertRaises(SystemExit):
+                        k.tick(self.root, self.state, ENABLED, interrupt, lambda: NOW)
+                with sqlite3.connect(self.path) as db:
+                    db.execute("update attempts set result='failed' where epoch=?", (EPOCH,))
+                self.agent["updatedAt"] += 1
+                self.turn(str(count), self.agent["updatedAt"])
+                k.tick(self.root, self.state, ENABLED, interrupt, lambda: NOW)
+                self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), int(count == 23))
+                self.assertEqual(len(self.rows("window_attempts")), int(count == 23))
+                self.assertEqual([r["quota_day"] for r in self.rows("attempts")],
+                                 [23148] * max(24, count))
+
+    def test_migration_retry_after_column_added(self):
+        self.legacy(24)
+        with sqlite3.connect(self.path) as db:
+            db.executescript("""
+                alter table attempts add column quota_day integer;
+                create trigger stop before update on attempts when old.updated_ms=1
+                begin select raise(abort,'migration'); end;
+            """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "migration"):
+            self.tick(**ENABLED)
+        self.assertFalse(self.calls)
+        self.assertEqual([r["quota_day"] for r in self.rows("attempts")], [None] * 24)
+        with sqlite3.connect(self.path) as db:
+            db.execute("drop trigger stop")
+        self.tick(**ENABLED)
+        self.assertEqual([r["quota_day"] for r in self.rows("attempts")], [23148] * 24)
+        self.assertFalse(self.rows("window_attempts"))
+
+    def test_window_insert_failure_rolls_back_both(self):
+        self.tick()
+        with sqlite3.connect(self.path) as db:
+            db.execute("""create trigger stop before insert on window_attempts
+                          begin select raise(abort,'window'); end""")
+        self.assertEqual(self.tick(**ENABLED), 2)
+        self.assertEqual(self.rows()[-1]["result"], "unknown")
+        for table in ("attempts", "window_attempts"):
+            self.assertFalse(self.rows(table))
+        self.assertFalse(any(c[:2] == ("agent", "send") for c in self.calls))
+
+    def test_duplicates_precede_full_day(self):
+        self.legacy(23)
+        with sqlite3.connect(self.path) as db:
+            db.execute("insert into attempts values(?,?,?,'failed',null,null,null,null)",
+                       (SID, EPOCH, UPDATED))
+        self.tick(**ENABLED)
+        self.assertEqual(self.rows()[-1]["result"], "duplicate")
+        with sqlite3.connect(self.path) as db:
+            db.execute("insert into window_attempts values(?,?,?)", (SID, EPOCH, UPDATED))
+        self.agent["updatedAt"] += 1
+        self.tick(**ENABLED)
+        self.assertEqual(self.rows()[-1]["result"], "duplicate")
+        self.assertEqual(len(self.rows("attempts")), 24)
+        self.assertEqual(len(self.rows("window_attempts")), 1)
+
+    def test_utc_boundary(self):
+        self.legacy(24)
+        midnight = 2_000_073_600_000
+        for offset in (-1, 0, 1):
+            self.now = midnight + offset
+            self.agent["updatedAt"] = self.now - 55 * 60000
+            self.turn(str(offset), self.agent["updatedAt"])
+
+            def lost(*args):
+                if args[:2] == ("agent", "send"):
+                    self.calls.append(args)
+                    raise TimeoutError
+                return self.cli(*args)
+
+            k.tick(self.root, self.state, ENABLED, lost, lambda: self.now)
+            self.assertEqual([r["quota_day"] for r in self.rows("attempts")],
+                             [23148] * 24 + [23149] * (offset + 1))
+            self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), offset + 1)
+            with sqlite3.connect(self.path) as db:
+                db.execute("update attempts set result='failed' where epoch=?", (EPOCH,))
 
 
 class Compatibility(TickFixture):
