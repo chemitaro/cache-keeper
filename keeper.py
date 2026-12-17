@@ -104,10 +104,18 @@ def ledger(path):
     """)
     columns = {column[1] for column in db.execute("pragma table_info(attempts)")}
     for name, kind in (("quota_day", "INTEGER"), ("cost_ms", "INTEGER"),
-                       ("cost_anchor", "TEXT"), ("cost_done_ms", "INTEGER")):
+                       ("cost_anchor", "TEXT"), ("cost_done_ms", "INTEGER"),
+                       ("provider", "TEXT NOT NULL DEFAULT 'claude'")):
         if name not in columns:
             db.execute(f"alter table attempts add column {name} {kind}")
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS codex_wakes(
+            session_id TEXT NOT NULL, epoch TEXT NOT NULL, updated_ms INTEGER NOT NULL,
+            seq INTEGER UNIQUE NOT NULL, state TEXT NOT NULL, first_input INTEGER,
+            first_cached INTEGER, input_sum INTEGER, cached_sum INTEGER,
+            decided_ms INTEGER, stop TEXT, resumed_ms INTEGER,
+            PRIMARY KEY(session_id,epoch,updated_ms));
+        CREATE UNIQUE INDEX IF NOT EXISTS codex_single ON codex_wakes(state) WHERE state='pending';
         CREATE INDEX IF NOT EXISTS cost_time ON attempts(cost_ms);
         CREATE TABLE IF NOT EXISTS cost_weeks(
             provider TEXT NOT NULL, week INTEGER NOT NULL, reservations INTEGER NOT NULL,
@@ -764,7 +772,7 @@ def compact_evaluation(trigger, chat, epoch, problem, control, config, input_age
 
 
 def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
-         scheduled_ms=None, tick_ms=None, settings_history=None):
+         scheduled_ms=None, tick_ms=None, settings_history=None, codex_dir=None):
     if settings_history is None:
         settings_history = SettingsHistory()
     if not config.get("prefix_recheck", True):
@@ -808,6 +816,10 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                     exit_code = 2
             except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                 exit_code = 2
+        codex_dir = codex_dir or Path.home() / ".codex"
+        files = CodexFiles(codex_dir)
+        if log.execute("select 1 from codex_wakes where state='pending'").fetchone():
+            resolve_codex(log, db, codex_dir, clock(), files)
         for a in agents["agents"]:
             if a["kind"] != "chat" or a["agent"] not in (
                 "claude",
@@ -1445,6 +1457,7 @@ def load_config(path):
     config = json.loads(path.read_text()) if path else {}
     if not isinstance(config, dict) or set(config) - {
         "send",
+        "codex_send",
         "prefix_recheck",
         "compact_observe",
         "owner_log_ready",
@@ -1457,7 +1470,7 @@ def load_config(path):
         "exclude",
     }:
         raise ValueError
-    for key in ("send", "owner_log_ready", "prefix_recheck", "compact_observe"):
+    for key in ("send", "codex_send", "owner_log_ready", "prefix_recheck", "compact_observe"):
         if type(config.get(key, False)) is not bool:
             raise ValueError
     for key in ("verified", "always", "exclude"):
@@ -1631,6 +1644,7 @@ def run_once(args, state, cli, clock, **times):
             clock,
             args.claude_dir,
             args.claude_json,
+            codex_dir=getattr(args, "codex_dir", None),
             **times,
         )
     except BlockingIOError:
@@ -2396,6 +2410,69 @@ def codex_delivery(db, directory, a, now, files=None):
     return requests
 
 
+def reserve_codex(log, key):
+    log.execute("""insert into codex_wakes(session_id,epoch,updated_ms,seq,state)
+        select ?,?,?,coalesce(max(seq),0)+1,'pending' from codex_wakes""", key)
+
+
+def codex_hold(log):
+    if log.execute("select 1 from codex_wakes where stop is not null and resumed_ms is null").fetchone():
+        return "codex_cache_streak"
+    if log.execute("""select 1 from attempts a left join codex_wakes w
+            using(session_id,epoch,updated_ms) where a.provider='codex' and w.seq is null
+            union all select 1 from codex_wakes where state='pending' limit 1""").fetchone():
+        return "codex_pending"
+
+
+def resolve_codex(log, db, directory, now, files=None):
+    cursor = log.execute("""select a.*,w.seq from codex_wakes w join attempts a
+        using(session_id,epoch,updated_ms) where w.state='pending' and a.provider='codex'""")
+    row = cursor.fetchone()
+    if not row:
+        return
+    a = dict(zip((c[0] for c in cursor.description), row))
+    amounts = (None,)*4
+    try:
+        if a["result"] not in ("sent", "failed", "race"):
+            raise Incomplete
+        requests = codex_delivery(db, directory, a, now, files)
+        state = "undelivered"
+        if requests:
+            first = requests[0]
+            amounts = first.i, first.c, sum(q.i for q in requests), sum(q.c for q in requests)
+            state = "hit" if first.c else "miss"
+    except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
+        if now < a["cost_ms"] + 10*MINUTE:
+            return
+        state = "unknown"
+    with log:
+        log.execute("begin immediate")
+        previous = log.execute("""select state from codex_wakes where seq<?
+            and seq>(select coalesce(max(seq),0) from codex_wakes where resumed_ms is not null)
+            and state<>'undelivered' order by seq desc limit 1""", (a["seq"],)).fetchone()
+        stop = None
+        failures = ("miss", "unknown")
+        if state in failures and previous and previous[0] in failures:
+            stop = "codex_cache_streak"
+        changed = log.execute("""update codex_wakes set state=?,first_input=?,first_cached=?,
+            input_sum=?,cached_sum=?,decided_ms=?,stop=? where seq=? and state='pending'""",
+                              (state, *amounts, now, stop, a["seq"])).rowcount
+    if changed and stop:
+        print("cache-keeper: codex_cache_streak", file=sys.stderr)
+
+
+def resume_codex(args, path):
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True, timeout=0)) as log, log:
+        log.execute("begin immediate")
+        if (load_config(args.config).get("codex_send") is not False
+                or log.execute("select 1 from codex_wakes where state='pending'").fetchone()
+                or log.execute("""select seq from codex_wakes where stop='codex_cache_streak'
+                    and resumed_ms is null""").fetchall() != [(args.resume_codex_cache,)]):
+            raise ValueError
+        log.execute("update codex_wakes set resumed_ms=? where seq=?", (wall_ms(), args.resume_codex_cache))
+    return 0
+
+
 def report_base(week):
     return dict(provider="claude", week=week, end=week+WEEK, rule="claude-2026-12-18",
                 unit="1e-8 USD", partial=False, reservations=0, measured=0, undelivered=0,
@@ -2501,9 +2578,11 @@ def cost_command(args, state):
         if not path.is_file():
             raise ValueError
         private_state(state)
-        resume = args.resume_cost is not None
+        resume = args.resume_cost is not None or args.resume_codex_cache is not None
         with (state / ("tick.lock" if resume else "cost.lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.resume_codex_cache is not None:
+                return resume_codex(args, path)
             if resume:
                 return resume_cost(args, path)
             report = weekly_cost(args, path, wall_ms())
@@ -2536,6 +2615,8 @@ def main():
     mode.add_argument("--daemon", action="store_true")
     mode.add_argument("--weekly-cost", action="store_true")
     mode.add_argument("--resume-cost")
+    mode.add_argument("--resume-codex-cache", type=int)
+    parser.add_argument("--codex-dir", type=absolute_path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--orca-cli", default=DEFAULT_CLI)
     parser.add_argument("--orca-dir", type=Path)
@@ -2544,7 +2625,7 @@ def main():
     parser.add_argument("--claude-json", type=absolute_path)
     args = parser.parse_args()
     state = args.state_dir or Path.home() / ".local/state/cache-keeper"
-    if args.weekly_cost or args.resume_cost is not None:
+    if args.weekly_cost or args.resume_cost is not None or args.resume_codex_cache is not None:
         return cost_command(args, state)
     if args.daemon:
         try:

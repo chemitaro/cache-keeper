@@ -1093,6 +1093,7 @@ class DailyLimit(TickFixture):
         self.assertEqual([r.pop("quota_day") for r in rows], [23148] * 23)
         for name in ("cost_ms", "cost_anchor", "cost_done_ms"):
             self.assertEqual([r.pop(name) for r in rows], [None] * 23)
+        self.assertEqual([r.pop("provider") for r in rows], ["claude"] * 23)
         self.assertEqual(rows, before)
         with sqlite3.connect(self.path) as db:
             db.execute("""insert into attempts(session_id,epoch,updated_ms,result)

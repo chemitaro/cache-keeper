@@ -140,3 +140,57 @@ class Evidence(EvidenceFixture):
 
         with patch.object(k, "codex_events", append), self.assertRaises(BlockingIOError):
             k.codex_delivery(self.db, self.root, a, NOW+200)
+
+
+class Safety(EvidenceFixture):
+    def setUp(self):
+        super().setUp()
+        self.state.mkdir(mode=0o700)
+        self.log = k.ledger(self.state / "keeper.sqlite3")
+        self.addCleanup(self.log.close)
+
+    def reserve(self, a):
+        with self.log:
+            self.log.execute("""insert into attempts(session_id,epoch,updated_ms,result,op,
+                delivery,cost_ms,cost_done_ms,cost_anchor,turn_id,provider) values
+                (:session_id,:epoch,:updated_ms,:result,:op,:delivery,:cost_ms,:cost_done_ms,
+                 :cost_anchor,:turn_id,'codex')""", a)
+            k.reserve_codex(self.log, (SID, EPOCH, a["updated_ms"]))
+
+    def test_first_miss_then_timeout_and_resume(self):
+        self.add_turn("q", NOW, [0, 9000])
+        a = self.attempt()
+        self.reserve(a)
+        k.resolve_codex(self.log, self.db, self.root, NOW+200)
+        row = self.rows("codex_wakes")[0]
+        self.assertEqual((row["state"], row["first_cached"], row["input_sum"], row["cached_sum"]),
+                         ("miss", 0, 20000, 9000))
+        self.reserve(dict(a, result="unknown", updated_ms=NOW, cost_ms=NOW+1000))
+        k.resolve_codex(self.log, self.db, self.root, NOW+600999)
+        self.assertEqual(k.codex_hold(self.log), "codex_pending")
+        k.resolve_codex(self.log, self.db, self.root, NOW+601000)
+        self.assertEqual(k.codex_hold(self.log), "codex_cache_streak")
+        self.assertEqual(self.rows("codex_wakes")[1]["state"], "unknown")
+        config = self.root / "config.json"
+        for flag, number, expected in [({}, 2, 1), ({"codex_send": False}, 1, 1),
+                                       ({"codex_send": False}, 2, 0), ({"codex_send": False}, 2, 1)]:
+            config.write_text(json.dumps(flag))
+            with patch("sys.argv", ["keeper.py", "--state-dir", str(self.state), "--config",
+                                    str(config), "--resume-codex-cache", str(number)]), \
+                    patch.object(k, "wall_ms", return_value=NOW+602000):
+                self.assertEqual(k.main(), expected)
+        self.assertIsNone(k.codex_hold(self.log))
+
+    def test_late_hit_does_not_replace_timeout_and_new_hit_resets_streak(self):
+        self.add_turn("q", NOW, [9000])
+        a = self.attempt()
+        self.reserve(dict(a, updated_ms=1, result="unknown", cost_ms=NOW-700000))
+        k.resolve_codex(self.log, self.db, self.root, NOW)
+        with self.log:
+            self.log.execute("update attempts set result='sent' where updated_ms=1")
+        self.reserve(a)
+        k.resolve_codex(self.log, self.db, self.root, NOW+200)
+        self.reserve(dict(a, updated_ms=2, result="unknown", cost_ms=NOW+1000))
+        k.resolve_codex(self.log, self.db, self.root, NOW+601000)
+        self.assertEqual([r["state"] for r in self.rows("codex_wakes")], ["unknown", "hit", "unknown"])
+        self.assertIsNone(k.codex_hold(self.log))
