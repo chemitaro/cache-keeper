@@ -62,30 +62,24 @@ def targets(path, counts):
     return selected
 
 
-def fingerprint(db):
-    info = db.stat()
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
 def ownership(db, counts):
-    before = fingerprint(db)
     try:
         db.with_name(db.name + "-wal").stat()
         counts["wal"] = True
     except FileNotFoundError:
         counts["wal"] = False
     owners = defaultdict(set)
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("BEGIN")
         for thread, session, epoch in conn.execute("""
                 SELECT codex_thread_id, session_id, epoch FROM journal_items
                 WHERE kind='message' AND root=1 AND hidden=0
                 AND codex_thread_id IS NOT NULL AND session_id IS NOT NULL
                 AND epoch IS NOT NULL"""):
             owners[thread].add((session, epoch))
-    if fingerprint(db) != before:
-        raise OSError
+        conn.execute("ROLLBACK")
     return owners
 
 
@@ -290,7 +284,7 @@ def report(home):
                 yield session, ms, prior, last
 
     tables, markers = summarize(observations())
-    assumptions = dict(send=False, checkpoint_only=True, price_model="GPT-6.3 Astra Standard",
+    assumptions = dict(send=False, checkpoint_only=False, price_model="GPT-6.3 Astra Standard",
                        units_per_usd=10_000_000, extra_input=32, output=32,
                        retention=["30m", "12h"])
     reason = next(("no_" + key for key in ("targets", "files", "pairs")
