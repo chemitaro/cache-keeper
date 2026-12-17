@@ -81,7 +81,7 @@ SQL
 python3 -B measure_codex.py
 ```
 
-既定の判断記録、Orca の DB 本体と Codex の利用通知を読み、終了値0で JSON を1件表示します。`assumptions.send` が false であること、`counts.files` と `counts.pairs`、`insufficient` を確認し、[評価手引き](docs/evaluation.md#codex-の手動測定)で間隔と費用を比較してください。通知間隔から実際の失効時刻や請求額は確定できません。終了値1は入力・集計失敗、2は引数誤りです。
+既定の判断記録、Orca の DB と Codex の利用通知を読み、終了値0で JSON を1件表示します。`assumptions.send` が false であること、`counts.files` と `counts.pairs`、`insufficient` を確認し、[評価手引き](docs/evaluation.md#codex-の手動測定)で間隔と費用を比較してください。通知間隔から実際の失効時刻や請求額は確定できません。終了値1は入力・集計失敗、2は引数誤りです。
 
 `counts.skipped_types` は種類を判別できた未知の行数です。前の通知と時刻は保持します。`counts.missing` は種類が判別できない、または必須部分が壊れていて前値を消した行数です。利用量は `event_msg` の `token_count` だけから取ります。`token_usage_record` は同じ利用を二重に数えるおそれがあるため読み飛ばします。
 
@@ -97,7 +97,18 @@ python3 -B measure_agy.py
 
 終了値0で集計 JSON が1件出ます。`send_enabled=false` と `usage_status=unavailable` を確認し、[評価手引き](docs/evaluation.md#antigravity-の手動測定)に沿って `pairs` と `bands` を読みます。測れるのは Orca の turn 完了間隔です。キャッシュ寿命、費用、便益は不明です。終了値1は入力失敗、2は引数誤りです。停止は再実行をやめるだけです。
 
-判断記録と Orca の DB 本体だけを読み、設定・台帳を変更しません。Antigravity の記録や本文を読まず、外部通信、未確定照会、送信、圧縮、`agy` やアプリの起動を行いません。巡回で `wake` と判断しても Antigravity への送信は無効です。
+判断記録と Orca の DB だけを読み、設定・台帳を変更しません。Antigravity の記録や本文を読まず、外部通信、未確定照会、送信、圧縮、`agy` やアプリの起動を行いません。巡回で `wake` と判断しても Antigravity への送信は無効です。
+
+## 両測定の DB 読み取りと再実行
+
+各コマンドは Orca の DB を読み取り専用で開き、最初の読み取り時点で確定した追加・更新・削除を WAL 分も含めて全組に反映します。未確定の変更やその後の更新は含みません。JSONL の読取時点や終了時点とはずれることがあります。
+
+- Codex は `assumptions.checkpoint_only=false` です。`counts.wal` は接続直前の `-wal` の有無です。
+- Antigravity の `wal` は接続直前か切断直後に `-wal` があれば true です。接続中に SQLite が作った場合も含みます。
+
+どちらのフラグも鮮度や反映件数を示しません。測定は DB を更新せず、チェックポイントを強制しません。SQLite が `-shm` の索引や読取位置を更新したり、権限に応じて `-shm` や `-wal` を作成したりすることがあります。
+
+DB を読めない場合は自動再試行せず終了値1で止まり、標準出力は空です。標準エラーには Codex は `measurement failed`、Antigravity は `measure_agy: input unavailable` の1行だけが出ます。入力の有無と読取権限を確認し、副ファイルには触れず、更新が落ち着いてから同じコマンドで全件を再測定してください。
 
 ## 動き
 

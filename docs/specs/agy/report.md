@@ -39,3 +39,42 @@ S3 の手引きは README と評価手引きの差分を設計 C、D に照合�
 - 主審は anthropic Claude Opus 5.5 / medium（subscription）。機能、要件充足、試験、安全性の4観点を完了し、P0〜P3 は各0件。審査と試験の検証は同一コミットでともに終了値0。仮 HOME での全テスト、基点からの差分検査も各0。
 - 追加の Gemini 4 Neon は共有キューで送信前に UI_CONTRACT_MISMATCH（終了値20、not_sent）。仕様審査分も recover で未送信を確認し、いずれも再送なし。主審と試験で判定した。
 - 証跡は `.workbench/final-quality-gate/agy/closure.md` に記録。実運用の確認はマージ後に統括が行う。送信は無効のまま。
+
+## レビュー記録
+
+### 2026-12-18 両測定の DB 読取改訂（Phase A）
+
+- standard、sdd。基点 `6d2941b5d01e1b338869c9ac1c50d800217e6680`。両仕様の要件・設計・計画を固定した合格コミットは `91955124ea00208c08baee661e87969d582da0ff`。
+- spec-review 第1回、anthropic Claude Opus 5.5 / high。合格。P0 0件、P1 0件、P2 0件、P3 3件。結果は `.workbench/spec-review/dbopen/round-1.json`。同じ SHA で再検証し、`round-1.check.json` と一致した。審査前後の作業ツリーと入力は不変。
+- P3 は Antigravity の wal が接続中に作られた副ファイルも反映し得る点、ロック待機の既定値の表現、Codex AC5 と AC8 の副ファイルに関する表現差。参考として記録し、仕様は変更していない。
+- 追加の google Gemini 4 Neon は UI_CONTRACT_MISMATCH で送信前に終了した。共通キューの結果は not_sent。未取得、再送なし。状態は `.workbench/spec-review/dbopen/gemini/state.json`。
+- 基点からの git diff --check は成功。実装と試験は Phase B、最終品質ゲートは Phase C で行う。
+
+### Phase B S1
+
+- 開始時の照合と全260件成功は .workbench/implement/dbopen/start.md に記録。仕様差分なし。
+- 6e78410a47f722b38dc1c21648d861861043f182。python3 -B -m unittest test_measure_codex.Inputs.test_wal_ownership test_measure_codex.Inputs.test_mtime_change_is_harmless は旧 immutable で採用0件と OSError、mode=ro と比較廃止・出力修正後は2件成功。SQL 検査追加時に試験側の引数名衝突を修正後、BEGIN 欠落で失敗を確認。明示的に開始・終了し python3 -B -m unittest test_measure_codex は22件成功。接続拒否・SELECT 中の例外・排他ロックは再試行なし。git diff --cached --check 成功、git-autocommit 後 clean。
+- git-autocommit がメッセージ生成時に primary: codex / gpt-6-luna (low) と表示した。測定・試験からの送信はない。生成先の扱いを統括へ確認。
+- 統括回答によりメッセージ生成は通常利用可。非送信は巡回と測定からの起こしに適用する。
+
+### Phase B S2
+
+- ac1895b10c0fdb9b1ae3ccbd685930fa080b72a1。python3 -B -m unittest test_measure_agy.Measurement.test_wal_turns test_measure_agy.Measurement.test_mtime_change_is_harmless test_measure_agy.Measurement.test_db_failures は旧 immutable で1 turn・0組、mtime 変化で例外、排他中も終了0。mode=ro と比較廃止で3件成功。
+- python3 -B -m unittest test_measure_agy.Measurement.test_one_snapshot_across_queries_and_sessions は BEGIN なしで非対象1・turn 4・5分帯2組と混在。単一トランザクションで当回0・2・0、次回2・4・2。python3 -B -m unittest test_measure_agy は19件成功。git diff --cached --check 成功、git-autocommit 後 clean。
+- 両測定で合成 WAL の確定追加・更新・削除と未確定更新、接続 URI、SQL 順序、許可列、close、本体・既存 WAL・入力・設定・台帳の内容と mtime を検査。SQLite 管理の -shm だけ比較対象外。移動・改名なし。
+
+### Phase B S3 の照合方法
+
+- git diff と git grep で両手引きの本体限定・変化拒否の旧説明を検査し、各 main の終了値、出力キー、失敗行と、接続前後の wal 判定を直接照合する。計画の全件試験と基点からの差分検査を行う。
+
+### Phase B S3 と完了確認
+
+- d5e980eb03d9ca98eed7e4ca21db336e5d448419。README.md と docs/evaluation.md の読取時点、出力、復旧を照合。git grep で旧説明なし（終了1）。git diff --cached --check 成功、git-autocommit 後の同一 HEAD で仮 HOME の python3 -B -m unittest discover -s . -p 'test_*.py' は264件成功、git diff --check 6d2941b5d01e1b338869c9ac1c50d800217e6680 HEAD は終了0、git status --short は空。
+- 仕様レビュー P3 ① Antigravity の wal は接続直前と切断直後の論理和であり SQLite が作成した場合も含み得ると両手引きに明記。② ロック待機は Python sqlite3.connect の既定を維持し、固定の待機時間は約束しない。試験だけ timeout=0 で実際の排他競合を確認。③ Codex AC5 の非更新と AC8 の SQLite 自身の副ファイル管理を区別し、直接操作なし、-shm 更新と副ファイル作成の可能性を明記。
+- 仕様・巡回・台帳の実装は変更なし。合成入力のみで実機未検証。Gemini の再送・回収操作なし。Phase B の未解決事項なし。最終品質ゲート、正本への記録反映、push、PR は統括側に引き継ぐ。
+
+### Phase C 最終品質ゲート
+
+- 合格コミットは `d5e980eb03d9ca98eed7e4ca21db336e5d448419`。standard の第1回で全4観点を確認。anthropic Claude Opus 5.5 / medium（subscription）は合格、P0〜P3 は各0件、未審査・未解決なし。通常の追加担当なし。
+- `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 6d2941b5d01e1b338869c9ac1c50d800217e6680 HEAD` は各終了0。審査と試験の検証も各終了0。証跡は `.workbench/final-quality-gate/dbopen/attempts/01/` の review.check.json と tests/manifest.json、tests/manifest.check.json。
+- 追加の Gemini 4 Neon は共有キューで送信前に UI_CONTRACT_MISMATCH となり未取得。仕様審査分も recover で未送信を確認。再送なし。実運用の確認はマージ後に統括が行う。
