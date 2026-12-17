@@ -2,37 +2,34 @@
 
 ## 基点と方式
 
-基点は C を含む main `7c8ca37f08f76b65b008ec631623b909d0b75124`（Phase A の基点 0c6dd15 と同じ tree）。方式は sdd。要件の確定前に既存の Claude 限定条件、方式の選択前に読み取り専用で会話世代とファイルの対応、時刻・6計数・累計差を確認した。計画時点で実モデルや実効保持の特定は不要で、試作・介入実験は行わない。
+今回の phase_a_base と最終比較の基点は main `40e0322912dc6561ca73e4aa836224dc583a1d53`。方式は sdd。実装済みの入力選択、分布・費用計算、非送信の条件を維持し、行の分類と件数を改訂する。D2 の読み取り専用照合で出所を決めた。実機の件数は合否の閾値にしない。
 
 ## 実装step
 
-順に各段階で合成試験の失敗、最小実装、成功、整理とコミットを記録する。T は `python3 -B -m unittest test_measure_codex`、F は下記の全件試験。仮 HOME、架空の会話と時刻・計数、合成 SQLite、偽 CLI のみを使う。
+順に合成試験の失敗、最小実装、成功、整理とコミットを記録する。T は `python3 -B -m unittest test_measure_codex`、F は下記の全件試験。仮 HOME、架空の時刻・計数・識別子、合成 SQLite と偽 CLI を使う。
 
 |段階|振る舞い|条件|観測点|検証|完了条件|途中レビュー|
 |---|---|---|---|---|---|---|
-|S1|対象ファイルを一度だけ選ぶ|AC1、5|D1 の入力選択と件数|T|対応表と除外が一致、本文列参照なし|なし|
-|S2|隣接利用から区間別の寿命を示す|AC2、3、5|D2〜3 の投影、ペアと集計表|T|欠測をまたがず境界・分母・偏りを再現|なし|
-|S3|読取量に応じ費用を比較する|AC4|D4 の各額・表|T|両保持と両価格行で算例・合計が一致|なし|
-|S4|手動で安全に測定し解釈できる|AC1〜6|D5 の実コマンド、既存巡回、README、docs/evaluation.md|T、F|下記の結合比較と合成記録による手順確認が完了|なし|
+|S1|未知の種類をまたいで利用間隔を測る|AC2、5、7|D2 の project と pairs|T|下記の系列と計数が一致し、本文の復号なし|なし|
+|S2|欠測と読み飛ばしを手動集計で見分ける|AC1〜7|D1、D3〜5 の CLI 出力、両手引き、既存回帰試験|T、F|下記の比較と手引きの確認が済み、入力選択・非送信も維持|なし|
 
-- S1 は全役割、他社、terminal の記録ファイルだけがある場合、重複巡回、別世代、別 thread、多重帰属、非 root・非表示、欠落、同じ末尾の複製、リンクと不正 ID、WAL のみの追加と本体変化を検証する。許可列以外を拒む SQLite authorizer 等で確認する。
-- S2 は任意 ordinal、偽の埋込イベント、本文をデコードしたら失敗する入力、欠落・null・真偽・負・桁超過、合計不一致、未完末尾、再通知、同時刻・逆順・累計飛び・リセット後の再開を試す。全下端の前後1ms と一致、1023/1024、部分・全・ゼロ、空・単一会話・回復例を照合する。
-- S3 は算例に加え、K の切捨て、L と I の大小両順、自然に全量読めた場合、W=0、272000 とその前後を I と L+32 で独立に試す。異なる価格行の混合集計と空欄も含む。
-- S4 は正常、再実行、空、引数誤り、欠損、破損、アクセス拒否で終了値・両出力の許可項目、外部通信・子プロセス禁止、入力・副ファイル・台帳・設定の不変を確認する。既存の単発・常駐で送信条件を全て揃えた窓内と無効時、混在一覧、再取得で Claude から Codex への変更、未確定照会を試し、偽 CLI と attempts、window_attempts、sends、cost_weeks、判断行で AC6 を判定する。手引きにはコマンド、比較例、出典と限界、停止方法、既存の停止条件を残す。
+- S1 では `test_missing_splits_series` の unknown 例だけを読み飛ばしの試験へ移し、他の欠測例は維持する。累計が1回分、2回分の通知を0秒と2秒に置き、間に token_usage_record、world_state、未列挙の種類（既知名に接尾辞を加えたものを含む）を各1行挟む。2秒の1組、読み飛ばし3、欠測・再通知・切断なしを確認する。ordinal 有無、先頭・末尾、偽の通知・復号不能バイトを含む後続、既知の非対象5通り、再通知と累計飛びも試す。
+- 種類の欠落・空・非文字列・閉じ引用符や区切りの破損、行頭の順序違い、event_msg の payload や内側の type の欠落、token_count の不正を各1行挟むと、欠測1で前後は組にならず、次の正常な2通知で再開する。欠測の直後に未知の行を置いても前値は戻らない。
+- S2 では複数ファイルの合算と、未知の行を除いた入力との差が `counts.skipped_types` だけであることを JSON 全体で照合する。空入力と既知だけなら0、未知だけの採用ファイルなら行数と `no_pairs`、未改行の未知行は `unfinished` だけに加算。種類名・原文が両出力に漏れず、入力と台帳は不変。README.md と docs/evaluation.md の counts 説明を更新し、両計数、前値への作用、利用量の出所と二重計上を避ける理由を合成例と照合する。
 
 ## 関門
 
-- 途中のコードレビューはなし。最終品質ゲートは載せ替え後の基点から S4 完了候補までの全差分。要件・設計・計画を固定し、functional-correctness、requirements-closure に test-adequacy と security-baseline を加える。仕様・最終の両審査で非送信、本文の非取得・非保存、寿命の判定、単価・費用と公式出典を確認する。
-- test_commands は `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 7c8ca37f08f76b65b008ec631623b909d0b75124 HEAD`。同一候補で両方の終了値0を要する。
-- record_paths は `docs/specs/codex/report.md` のみ。最終合格まで `.workbench/review-records/codex/report.md` に蓄積し、仕様合格コミット、記録のパスと SHA-256 を引き継ぐ。最終合格後に記録だけコミットする。
+- 途中のコードレビューはなし。最終品質ゲートは今回の基点から S2 完了候補までの全差分。要件・設計・計画を固定し、functional-correctness、requirements-closure に test-adequacy と security-baseline を加える。仕様・最終の両審査で非送信、本文の非取得・非保存、未知と破損の分岐、重複計上の防止と集計表への影響を確認する。
+- test_commands は `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 40e0322912dc6561ca73e4aa836224dc583a1d53 HEAD`。同一候補で両方の終了値0を要する。
+- record_paths は `docs/specs/codex/report.md` のみ。最終合格まで `.workbench/review-records/codex-fix/report.md` に蓄積し、仕様合格コミット、記録のパスと SHA-256 を引き継ぐ。最終合格後に既存の報告に一度だけ追記し、記録だけコミットする。
 - second_opinion は none。merge は owner。
 
 ## モデルと推論
 
 - 2026-12-18 の統括指定。Phase A は統括が起動した codex GPT-6.3 Astra / high。仕様のみ。
-- Phase B は impl（codex GPT-6.3 Astra / medium）1担当に S1〜S4 と結合確認を割り当てる。標準ライブラリと合成記録で検証できるため。Phase C 担当も codex GPT-6.3 Astra / medium。
+- Phase B は impl（codex GPT-6.3 Astra / medium）1担当に S1〜S2 と結合確認を割り当てる。標準ライブラリと合成記録で検証できるため。Phase C 担当も codex GPT-6.3 Astra / medium。
 - review-run の合否担当は仕様が anthropic Claude Opus 5.5 / high、最終品質ゲートが anthropic Claude Opus 5.5 / medium。途中担当、通常追加なし。
-- 毎回 google Gemini 4 Neon（gemini-web、neon、推論指定なし）を共通キューで並行する。合格条件には含めず、得られた P0/P1 は修正または根拠をもって反論し、未取得理由を記録する。
+- 毎回 google Gemini 4 Neon（gemini-web、neon、推論指定なし）を共通キューで並行する。合格条件には含めず、得られた P0/P1 は修正または根拠をもって反論し、未取得理由を記録し再送しない。
 
 ## 後続への引き継ぎ
 
