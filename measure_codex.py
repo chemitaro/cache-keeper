@@ -194,9 +194,15 @@ MINUTES = (0, 1, 5, 10, 15, 20, 25, 28, 29, 30, 31, 32, 35, 40, 45,
            50, 53, 59, 60, 65, 90, 120, 360, 720, 1440)
 
 
+def empty_costs():
+    return {duration: {key: 0 for key in ("natural", "wake", "failed", "reread", "hit",
+                                          "difference", "additional")}
+            for duration in ("30m", "12h")}
+
+
 def summarize(observations):
     tables = {size: [dict(minutes=m, n=0, sessions=set(), zero=0, partial=0, full=0,
-                          input=0, cached=0, written=0) for m in MINUTES]
+                          input=0, cached=0, written=0, costs=empty_costs()) for m in MINUTES]
               for size in ("below_1024", "at_least_1024")}
     for session, ms, prior, last in observations:
         i, c, w = last[:3]
@@ -207,12 +213,18 @@ def summarize(observations):
         row["input"] += i
         row["cached"] += c
         row["written"] += w
+        for duration, amounts in row["costs"].items():
+            for name, amount in costs(prior, i, c, w, duration).items():
+                amounts[name] += amount
         row["zero" if not c else "full" if c == i else "partial"] += 1
 
     for rows in tables.values():
         for row in rows:
             row["sessions"] = len(row["sessions"])
             n = row["n"]
+            for amounts in row["costs"].values():
+                for name, total in amounts.items():
+                    amounts[name] = dict(total=total, average=[total, n] if n else None)
             row["zero_rate"] = [row["zero"], n] if n else None
             row["read_share"] = [row["cached"], row["input"]] if n else None
 
@@ -228,3 +240,22 @@ def summarize(observations):
         if row["zero"] < row["n"]:
             markers["last_read"] = point
     return tables, markers
+
+
+def prices(size, retention):
+    if size <= 272000:
+        return 80, 4, {"30m": 100, "12h": 200}[retention], 400
+    return 160, 8, {"30m": 200, "12h": 400}[retention], 600
+
+
+def costs(prior, i, c, w, retention):
+    normal, read, write, _ = prices(i, retention)
+    _, wake_read, wake_write, output = prices(prior + 32, retention)
+    common = min(prior, i)
+    k = prior * c // i
+    return dict(natural=(i - c - w) * normal + c * read + w * write,
+                wake=k * wake_read + (prior - k + 32) * wake_write + 32 * output,
+                failed=(prior + 32) * wake_write + 32 * output,
+                reread=common * write, hit=common * read,
+                difference=common * (write - read),
+                additional=(common - min(common, c)) * (write - read))

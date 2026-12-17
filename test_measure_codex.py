@@ -211,3 +211,38 @@ class Distribution(unittest.TestCase):
         self.assertEqual(markers, dict(first_zero=dict(minutes=0, n=3, sessions=2),
                                       half_zero=dict(minutes=1, n=2, sessions=1),
                                       last_read=dict(minutes=5, n=1, sessions=1)))
+
+
+class Prices(unittest.TestCase):
+    def test_example(self):
+        self.assertEqual(measure.costs(2000, 2000, 1500, 400, "30m"),
+                         dict(natural=54000, wake=72000, failed=216000, reread=200000,
+                              hit=8000, difference=192000, additional=48000))
+        self.assertEqual(measure.costs(2000, 2000, 1500, 400, "12h"),
+                         dict(natural=94000, wake=125200, failed=419200, reread=400000,
+                              hit=8000, difference=392000, additional=98000))
+
+    def test_independent_price_rows(self):
+        for duration, write in (("30m", 100), ("12h", 200)):
+            for size, factor, output in [(271999, 1, 400), (272000, 1, 400), (272001, 2, 600)]:
+                after = measure.costs(2000, size, 1, 0, duration)
+                self.assertEqual(after["natural"], ((size - 1) * 80 + 4) * factor)
+                self.assertEqual(after["reread"], 2000 * write * factor)
+                self.assertEqual(after["wake"], 2032 * write + 12800)
+                before = measure.costs(size - 32, 2000, 2000, 0, duration)
+                self.assertEqual(before["wake"],
+                                 ((size - 32) * 4 + 32 * write) * factor + 32 * output)
+                self.assertEqual(before["failed"], size * write * factor + 32 * output)
+                self.assertEqual(before["hit"], 8000)
+                self.assertEqual(before["additional"], 0)
+        self.assertEqual(measure.costs(2001, 2000, 1500, 0, "30m")["wake"], 72100)
+
+    def test_mixed_totals(self):
+        long = (272001, 0, 0, 0, 0, 272001)
+        tables, _ = measure.summarize([("a", 1, 2000, USE), ("a", 2, 2000, long)])
+        row, empty = tables["at_least_1024"][:2]
+        for key, expected in (("30m", 43574160), ("12h", 43614160)):
+            amount = row["costs"][key]["natural"]
+            self.assertEqual(amount, dict(total=expected, average=[expected, 2]))
+            for value in empty["costs"][key].values():
+                self.assertEqual(value, dict(total=0, average=None))
