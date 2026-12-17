@@ -998,6 +998,13 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
             )
             if scheduled_ms is not None:
                 record["scheduled_ms"] = scheduled_ms
+            if claude and config.get("compact_observe") is True:
+                trigger = compact_trigger(record)
+                if trigger:
+                    record["compact"] = compact_evaluation(
+                        trigger, chat, epoch, problem, control, config,
+                        compact_input_age(db, sid, epoch, now),
+                    )
             line = json.dumps(record, allow_nan=False)
             if scheduled_ms is None:
                 print(line, file=records, flush=True)
@@ -1423,6 +1430,7 @@ def load_config(path):
     if not isinstance(config, dict) or set(config) - {
         "send",
         "prefix_recheck",
+        "compact_observe",
         "owner_log_ready",
         "verified",
         "start",
@@ -1433,7 +1441,7 @@ def load_config(path):
         "exclude",
     }:
         raise ValueError
-    for key in ("send", "owner_log_ready", "prefix_recheck"):
+    for key in ("send", "owner_log_ready", "prefix_recheck", "compact_observe"):
         if type(config.get(key, False)) is not bool:
             raise ValueError
     for key in ("verified", "always", "exclude"):
