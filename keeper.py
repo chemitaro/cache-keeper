@@ -781,6 +781,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                     warning = "unavailable"
                     inventory = {}
             problem = roles(org, inventory, a, chat)
+            if claude and warning == "unavailable" and not problem:
+                problem = "worker_unknown"
             if warning == "rechecked":
                 warning = (
                     "live_worker"
@@ -830,6 +832,9 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 result = unresolved[0]
                 exit_code = 2
             control, effective = controls(window, choice, config)
+            if claude and problem and effective == "wake":
+                choice = Decision("none", problem)
+                effective = "none"
             safety = "ok" if safe(chat.completed) else "unsafe_c"
             if warning == "unavailable":
                 safety = "worker_unknown"
@@ -963,6 +968,7 @@ def workers(cli):
         cursor = info.get("nextCursor")
         if (
             page["scope"]["source"] != "all"
+            or page.get("truncated") or info.get("truncated") or page.get("unreachable")
             or (info.get("hasMore") and not cursor)
             or any(
                 not cursor or not w.endswith("Follow page.nextCursor with --cursor.")
@@ -971,6 +977,8 @@ def workers(cli):
         ):
             raise ValueError("incomplete workers")
         for w in page["workers"]:
+            if w["dispatchId"] in found:
+                raise ValueError("duplicate dispatch")
             found[w["dispatchId"]] = w
         if not cursor:
             return found
@@ -1016,16 +1024,15 @@ def roles(org, active, a, chat):
         (chat.sid,),
     ):
         w = active.get(dispatch)
-        if not w or w["runId"] != run or w["dispatchStatus"] != "dispatched":
+        if not w or w.get("runId") != run or w.get("dispatchStatus") != "dispatched":
             problem = "worker_unknown"
             continue
-        projection = w["projection"]
-        if projection["liveness"]["verdict"] == "exited":
+        projection = w.get("projection")
+        liveness = projection.get("liveness") if isinstance(projection, dict) else None
+        verdict = liveness.get("verdict") if isinstance(liveness, dict) else None
+        if verdict == "exited":
             continue
-        if (
-            projection["outcome"] != "in_progress"
-            or projection["liveness"]["verdict"] != "live"
-        ):
+        if verdict != "live" or projection.get("outcome") != "in_progress":
             problem = "worker_unknown"
             continue
         chat.parent = True
@@ -1044,15 +1051,27 @@ def roles(org, active, a, chat):
     return problem
 
 
+def bot_inventory(page, key):
+    if any(part.get(field) for part in (page, page.get("page", {}))
+           for field in ("unreachable", "truncated", "hasMore", "nextCursor")):
+        raise ValueError("incomplete bot inventory")
+    if not isinstance(page[key], list):
+        raise ValueError("invalid bot inventory")
+    return page[key]
+
+
 def bot_chats(cli):
-    page = cli("bot", "list")
-    if page.get("unreachable"):
-        raise ValueError("bot inventory")
+    names = set()
     result = {}
-    for bot in page["bots"]:
-        for c in cli("bot", "chats", "--bot", bot["name"])["chats"]:
-            if c["id"] in result:
-                raise ValueError("duplicate chat")
+    for bot in bot_inventory(cli("bot", "list"), "bots"):
+        name = bot["name"]
+        if not isinstance(name, str) or not name or name in names or type(bot["paused"]) is not bool:
+            raise ValueError("invalid bot")
+        names.add(name)
+        for c in bot_inventory(cli("bot", "chats", "--bot", name), "chats"):
+            if (not isinstance(c["id"], str) or not c["id"] or c["id"] in result
+                    or type(c["home"]) is not bool or type(c["closed"]) is not bool):
+                raise ValueError("invalid bot chat")
             result[c["id"]] = (c["home"], c["closed"] or bot["paused"])
     return result
 
