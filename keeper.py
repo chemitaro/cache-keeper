@@ -694,6 +694,61 @@ def detect_late(log, now):
             print("cache-keeper: cost_late", file=sys.stderr)
 
 
+COMPACT_UNSAFE = {
+    "role_changed", "role_unknown", "worker_unknown", "dispatch_unknown",
+    "work_unknown", "recent_input", "input_unknown", "cost_clock", "unsafe_c",
+}
+COMPACT_HOLDS = (COMPACT_UNSAFE - {"unsafe_c"}) | {
+    "prefix_changed", "prefix_unknown", "api_expired", "api_unknown",
+    "daily_limit", "cost_over", "cost_unknown_streak",
+}
+
+
+def compact_trigger(record):
+    action, reason = record["action"], record["reason"]
+    effective, result = record["effective"], record["result"]
+    if action == "miss":
+        return "miss"
+    if action == "none" and result == "observe" and reason in COMPACT_HOLDS:
+        return reason
+    if effective == "wake" and result in ("limit", "expired", "unsafe_c"):
+        return result
+    if action == effective == "sleep" and reason == "idle":
+        return "idle"
+    return None
+
+
+def compact_evaluation(trigger, chat, epoch, problem, control, config, input_age_ms,
+                       typing=None, queued=None, compact=None, upper=None, lower=None):
+    reasons = []
+    recent = (chat.role in ("chat", "bot", "former", "open") and not chat.finished
+              and chat.work is not None and 0 <= chat.work < config.get("idle", 180))
+    eligible = (
+        trigger not in COMPACT_UNSAFE and not problem and epoch
+        and chat.state == "done" and not chat.paused and not chat.exclude and not chat.pulse
+        and control not in ("excluded", "coord_pulse") and chat.compacted is False
+        and chat.age is not None and 0 <= chat.age < math.inf
+        and chat.completed is not None and 0 <= chat.completed < math.inf
+        and (chat.home or chat.parent or recent)
+    )
+    if not eligible:
+        reasons.append("ineligible")
+    if input_age_ms is None:
+        reasons.append("input_unknown")
+    elif input_age_ms < 900000:
+        reasons.append("input_recent")
+    if typing is not False:
+        reasons.append("typing" if typing is True else "typing_unknown")
+    if queued is not False:
+        reasons.append("queued" if queued is True else "queue_unknown")
+    cost, next_upper, plain_lower, reason = compact_costs(compact, upper, lower)
+    if reason:
+        reasons.append(reason)
+    return dict(trigger=trigger, input_age_ms=input_age_ms, typing=typing, queued=queued,
+                compact_cost=cost, next_upper=next_upper, plain_lower=plain_lower,
+                reasons=reasons, candidate=not reasons)
+
+
 def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
          scheduled_ms=None, tick_ms=None, settings_history=None):
     if settings_history is None:
@@ -1139,11 +1194,8 @@ def week_start(ms):
     return ms - (ms - 4 * DAY_MS) % WEEK
 
 
-def input_hold(db, sid, epoch, now, send_ms):
-    if now < send_ms:
-        return "input_unknown"
-    # Return only a classification and numeric timestamps, never message contents.
-    query = """
+# Return only a classification and numeric timestamps, never message contents.
+INPUT_SOURCES = """
         SELECT CASE
             WHEN NOT json_valid(payload_json) THEN 'unknown'
             WHEN json_type(payload_json) IS NOT 'object'
@@ -1159,9 +1211,33 @@ def input_hold(db, sid, epoch, now, send_ms):
             END
         FROM journal_items WHERE session_id=? AND epoch=?
           AND kind='message' AND message_role='user'"""
+
+
+def compact_input_age(db, sid, epoch, now):
+    if not epoch:
+        return None
+    latest = None
+    try:
+        with closing(db.execute(INPUT_SOURCES, (sid, epoch))) as rows:
+            for source, observed in rows:
+                if source == "unknown":
+                    return None
+                if source == "human":
+                    if observed is None or not math.isfinite(observed) or not 0 < observed <= now:
+                        return None
+                    if latest is None or observed > latest:
+                        latest = observed
+    except sqlite3.Error:
+        return None
+    return now - latest if latest is not None else None
+
+
+def input_hold(db, sid, epoch, now, send_ms):
+    if now < send_ms:
+        return "input_unknown"
     hold = None
     try:
-        with closing(db.execute(query, (sid, epoch))) as rows:
+        with closing(db.execute(INPUT_SOURCES, (sid, epoch))) as rows:
             for source, observed in rows:
                 if source == "unknown":
                     return "input_unknown"
