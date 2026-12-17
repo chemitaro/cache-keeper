@@ -30,8 +30,8 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 | `hint` | 観測時に `agent read --limit 1` の末尾が利用者の `/compact` か。判断には使わない。`done` で停止中でない会話を、`send` が true でないときだけ調べる |
 | `streak` | 連続した照合済みの起こし応答の数。観測だけでは増えない。実作業でリセット |
 | `warning` | 26回目以降の窓での worker の再確認の結果。`live_worker`、`no_live_worker`、`unavailable`、未実施は `null` |
-| `action`、`reason` | 元の判断（`wake`、`sleep`、`none`、`miss`、`cold`）と理由（`home`、`workers`、`compacted`、`early`、`outside_window`、`not_done`、`bot_inactive`、`time_unknown`、`receipt_unknown`、`prefix_changed`、`prefix_unknown`、`api_unknown`、`api_expired` など）。`early`・`outside_window` は `window_clock` の時計で決まる。`prefix_changed` はキャッシュの先頭に関わる設定（Claude Code の設定ファイルと MCP の設定）が、記録に残る最後の描き直し（指示の読み込みかリクエストの形の記録の新しい方）より後に更新された、`prefix_unknown` はそれを確かめられなかったため送らなかった行。`api_unknown` は Claude の記録で最後の呼び出しと応答を確かめられなかった、`api_expired` は最後の呼び出しから60分以上たっていたため送らなかった行（README の「Claude の呼び出しの確認」）。どれも `action` は `none`、元の判断の理由は残らない |
-| `control` | 適用した制御（`excluded`、`coord_pulse`、`always`）。なしは `null`。`prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の行でも適用した制御のまま |
+| `action`、`reason` | 元の判断（`wake`、`sleep`、`none`、`miss`、`cold`）と理由（`home`、`workers`、`compacted`、`early`、`outside_window`、`not_done`、`bot_inactive`、`time_unknown`、`receipt_unknown`、`prefix_changed`、`prefix_unknown`、`api_unknown`、`api_expired`、`daily_limit` など）。`early`・`outside_window` は `window_clock` の時計で決まる。`prefix_changed` はキャッシュの先頭に関わる設定（Claude Code の設定ファイルと MCP の設定）が、記録に残る最後の描き直し（指示の読み込みかリクエストの形の記録の新しい方）より後に更新された、`prefix_unknown` はそれを確かめられなかったため送らなかった行。`api_unknown` は Claude の記録で最後の呼び出しと応答を確かめられなかった、`api_expired` は最後の呼び出しから60分以上たっていたため送らなかった行（README の「Claude の呼び出しの確認」）。どれも `action` は `none`、元の判断の理由は残らない |
+| `control` | 適用した制御（`excluded`、`coord_pulse`、`always`）。なしは `null`。`prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired`・`daily_limit` の行でも適用した制御のまま |
 | `effective` | 制御を適用した後の判断 |
 | `in_window` | `b` が設定の窓（`start` 以上 `end` 未満）の中か。Claude でも更新の時計のままで、旧版の行と比べるために残す |
 | `miss` | 同じ更新（`session_id`・`epoch`・`updated_ms`）の前回の判断が `early` で、今回が上端以降のときだけ1度真。`early` と上端は採用した時計で決まるが、単位は更新のままなので、更新をまたいだ見逃しは数えない（後述の実効窓で数える）。初見の古い更新、窓を見た後、既に報告した窓外は `action` が `cold` |
@@ -44,11 +44,12 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 最初の `tick_ms` から7日間を切り出して数えます。窓の値は設定の `start`・`end`（既定 53・59）に合わせます。
 
 - **窓の見逃し**：更新の時計による従来の集計で、旧版と比べるために残します。分母は、同じ `session_id`・`epoch`・`updated_ms` で窓の前（`b < start`）と上端以降（`b >= end`）の両方が見えた休みです。途中で更新された休みや、観測の始めか終わりで切れた休みは除きます。分子は、そのうち窓内を1度も見なかった休みです。分母が0なら評価できません。
-- **実効窓の見逃し**：新版が実際に使った時計による集計です。`window_clock` のある done の行（`bot_inactive` を除く）を、`provider`・`session_id`・`epoch`・`window_clock`・`window_ms` の組ごとにまとめ、`at_ms − window_ms` が設定の窓の前・中・後のどれかを求めます。分母は前と上端以降の両方が見えた組、分子はそのうち窓内を1度も見なかった組です。更新だけが進んでも Claude の組は分かれないので、従来の集計では除かれる、更新をまたいだ見逃しも数えます。窓内の行が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の保留だけだった組は見逃しに数えず、「窓内の保留だけ」として別に数えます。
+- **実効窓の見逃し**：新版が実際に使った時計による集計です。`window_clock` のある done の行（`bot_inactive` を除く）を、`provider`・`session_id`・`epoch`・`window_clock`・`window_ms` の組ごとにまとめ、`at_ms − window_ms` が設定の窓の前・中・後のどれかを求めます。分母は前と上端以降の両方が見えた組、分子はそのうち窓内を1度も見なかった組です。更新だけが進んでも Claude の組は分かれないので、従来の集計では除かれる、更新をまたいだ見逃しも数えます。窓内の行が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired`・`daily_limit` の保留だけだった組は見逃しに数えず、「窓内の保留だけ」として別に数えます。
   - `window_clock` のない旧版の行は「旧行」、世代・`b`・`window_ms` が欠けた行や、`window_ms` が判断の時刻より後の行は「欠測・不正」として別に数え、補いません。旧行だけ、または分母が0なら評価不能です。
   - 設定の `start`・`end` が一定で、収集が途中で欠けていない区間で比べます。版の切替や設定の変更をまたぐ区間、記録が欠けた区間（「旧版との比較」の欠落）は改善の根拠に使いません。
 - **手掛かりの見落とし・誤検出**：`compacted` と `hint` が両方とも既知の行だけを使います。見落としは「印ありで手掛かりなし」、分母は印あり。誤検出は「手掛かりありで印なし」、分母は手掛かりあり。
-- **抑止と上書き**：`control` がある行で、`wake` → `none` は抑止、`wake` 以外 → `wake` は上書きです。`reason` が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の行は `action` も `none` になるので、制御の抑止・上書きに数えず、次の項目で別に数えます。
+- **抑止と上書き**：`control` がある行で、`wake` → `none` は抑止、`wake` 以外 → `wake` は上書きです。`reason` が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired`・`daily_limit` の行は `action` も `none` になるので、制御の抑止・上書きに数えず、理由ごとに別に数えます。
+- **日次上限による保留**：`daily_limit` は同じ会話の当日の予約が24件以上で止めた行です。`send_ms` と `send_c` が付き、`effective` は `none`、`result` は `observe` です。週次集計では理由別に独立して数えます。両集計とも、窓内が `daily_limit` だけの組も「窓内の保留だけ」に含め、見逃しに含めません。予約数は配送件数や token 費用を示しません。
 - **先頭の変更と呼び出しによる保留**：`reason` が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の行の数です。`api_unknown` が続けば、記録の形の変化や、従来の形の会話で更新の時計が窓の外にあることを疑います。会話ごとに続く期間と、`prefix_unknown` の割合も確かめます。`prefix_unknown` が多ければ参照先（`--claude-dir`、`--claude-json`）や記録の形の変化を疑います。`prefix_changed` は設定の無関係な編集でも起き（過剰な抑止）、描き直しの記録だけで基準が進むと設定の変更を見逃します。抽出した会話の内訳を README の「保留が続くとき」の手順で確かめ、説明できない抑止は別に数えます。
 - **完了時計だけ窓内**：`c` は窓内だが `b` は窓の前という行の数です。新版の Claude ではこの行も窓内として判断します。
 - **巡回の欠落**：`tick_ms` の間隔が5分より大きく空いていないかを確かめます。常駐では次の「旧版との比較」のスクリプトで、`schedule.jsonl` の飛ばし、予定の空白、終了のない開始を数えます。
@@ -61,7 +62,7 @@ python3 -IB - "${1:-$HOME/.local/state/cache-keeper/stage1.jsonl}" <<'PY'
 import collections, json, os, sys
 start_min = float(os.environ.get("START", 53))
 end_min = float(os.environ.get("END", 59))
-HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired")
+HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit")
 spells = collections.defaultdict(set)
 windows = collections.defaultdict(set)
 counts = collections.Counter()
@@ -229,7 +230,7 @@ for r in decisions:
         continue
     age = (r["at_ms"] - w) / 60000
     key = r.get("provider"), r.get("session_id"), r["epoch"], r["window_clock"], w
-    held = r.get("reason") in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired")
+    held = r.get("reason") in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit")
     windows[key].add("pre" if age < start_min else "post" if age >= end_min
                      else "held" if held else "in")
 order = sorted(ticks)

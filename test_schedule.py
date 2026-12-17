@@ -174,7 +174,7 @@ class Budget(Fixture):
         with sqlite3.connect(self.state / "keeper.sqlite3") as log:
             for i in range(26):
                 self.turn(str(i), UPDATED - i * 3000000)
-                log.execute("insert into attempts values(?,?,?,'sent',null,null,null,?)",
+                log.execute("insert into attempts(session_id,epoch,updated_ms,result,turn_id) values(?,?,?,'sent',?)",
                             (SID, EPOCH, i, "turn:" + str(i)))
 
         def run(argv, **kwargs):
