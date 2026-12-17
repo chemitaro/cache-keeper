@@ -1216,6 +1216,30 @@ class Command(PrefixFixture):
             self.assertEqual(self.invoke(option, "private-input"), 2)
         self.assertEqual(len(self.rows()), 5)
 
+    def test_prefix_recheck_config_and_private_outputs(self):
+        example = k.load_config(Path(k.__file__).with_name("config.example.json"))
+        self.assertIs(example.get("prefix_recheck"), True)
+        self.assertIs(example["send"], False)
+        for invalid in (0, 1, "true", None):
+            self.config.write_text(json.dumps({"prefix_recheck": invalid}))
+            self.assertEqual(self.invoke(), 64)
+        settings = self.claude / "settings.json"
+        settings.write_text('{"env":{"sample":"private-input"}}')
+        os.utime(settings, ns=(START, START + 1))
+        self.answer["message"]["usage"].update(cache_read_input_tokens=90,
+                                                cache_creation_input_tokens=9)
+        self.write(self.mark, self.request, self.answer)
+        for config, reason in (({}, "recent"), ({"prefix_recheck": False}, "prefix_changed")):
+            self.config.write_text(json.dumps(config))
+            self.assertEqual(self.invoke(), 0)
+            self.assertEqual(self.rows()[-1]["reason"], reason)
+        self.assertEqual({p.name for p in self.state.iterdir()},
+                         {"keeper.sqlite3", "tick.lock", "stage1.jsonl"})
+        with closing(sqlite3.connect(self.state / "keeper.sqlite3")) as db:
+            dump = str(list(db.iterdump())) + (self.state / "stage1.jsonl").read_text()
+        for secret in (UUID, str(self.root), "private-input", "cache_read_input_tokens"):
+            self.assertNotIn(secret.lower(), dump.lower())
+
     def test_private_inputs_and_v1(self):
         self.config.write_text(json.dumps(ENABLED))
         self.write(
