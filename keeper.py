@@ -13,7 +13,8 @@ import stat
 import subprocess
 import sys
 import time
-from collections import OrderedDict
+from bisect import bisect_right
+from collections import Counter, defaultdict, OrderedDict
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -101,8 +102,21 @@ def ledger(path):
             PRIMARY KEY(session_id,epoch,completed_ms));
         PRAGMA user_version=1;
     """)
-    if not any(column[1] == "quota_day" for column in db.execute("pragma table_info(attempts)")):
-        db.execute("alter table attempts add column quota_day INTEGER")
+    columns = {column[1] for column in db.execute("pragma table_info(attempts)")}
+    for name, kind in (("quota_day", "INTEGER"), ("cost_ms", "INTEGER"),
+                       ("cost_anchor", "TEXT"), ("cost_done_ms", "INTEGER")):
+        if name not in columns:
+            db.execute(f"alter table attempts add column {name} {kind}")
+    db.executescript("""
+        CREATE INDEX IF NOT EXISTS cost_time ON attempts(cost_ms);
+        CREATE TABLE IF NOT EXISTS cost_weeks(
+            provider TEXT NOT NULL, week INTEGER NOT NULL, reservations INTEGER NOT NULL,
+            status TEXT NOT NULL, report TEXT, decided_ms INTEGER, resumed_ms INTEGER,
+            stop TEXT, cost_late INTEGER, PRIMARY KEY(provider, week));
+        CREATE INDEX IF NOT EXISTS cost_open ON cost_weeks(provider,week) WHERE status='open';
+        CREATE INDEX IF NOT EXISTS cost_stopped ON cost_weeks(provider,week)
+            WHERE stop IS NOT NULL AND resumed_ms IS NULL;
+    """)
     return db
 
 
@@ -645,6 +659,39 @@ def private_state(state):
         raise ValueError("private directory required")
 
 
+OPEN_WEEK = """select week,cost_late from cost_weeks
+    where provider='claude' and status='open' order by week limit 1"""
+STOP_WEEK = """select week,stop from cost_weeks where provider='claude'
+    and stop is not null and resumed_ms is null order by week limit 1"""
+
+
+def stop_reason(log, week, status):
+    if status == "over":
+        return "cost_over"
+    if status == "unknown" and log.execute("""select 1 from cost_weeks
+            where provider='claude' and week=? and status='unknown'""", (week-WEEK,)).fetchone():
+        return "cost_unknown_streak"
+
+
+def cost_hold(log, now):
+    stopped = log.execute(STOP_WEEK).fetchone()
+    if stopped:
+        return stopped[1]
+    if log.execute("""select 1 from cost_weeks where provider='claude'
+                      and status='open' and week>? limit 1""", (week_start(now),)).fetchone():
+        return "cost_clock"
+
+
+def detect_late(log, now):
+    row = log.execute(OPEN_WEEK).fetchone()
+    if row and row[1] is None and now >= row[0] + WEEK + DAY_MS:
+        with log:
+            changed = log.execute("""update cost_weeks set cost_late=? where provider='claude'
+                and week=? and status='open' and cost_late is null""", (now, row[0])).rowcount
+        if changed:
+            print("cache-keeper: cost_late", file=sys.stderr)
+
+
 def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
          scheduled_ms=None, tick_ms=None, settings_history=None):
     if settings_history is None:
@@ -659,6 +706,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
         lock = stack.enter_context((state / "tick.lock").open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         log = stack.enter_context(closing(ledger(state / "keeper.sqlite3")))
+        detect_late(log, tick_ms)
         # Charge undated reservations from older versions once, even on observation ticks.
         if log.execute("select 1 from attempts where quota_day is null limit 1").fetchone():
             with log:
@@ -685,7 +733,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 if args[4] is None:
                     cli("agent", "wait", args[3], "--timeout", "1")
                     exit_code = 2
-                elif settle(log, db, cli, *args) != "sent":
+                elif settle(log, db, cli, *args, clock) != "sent":
                     exit_code = 2
             except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                 exit_code = 2
@@ -804,32 +852,40 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 and a["agent"] == "claude"
                 and a["agent"] in config.get("verified", [])
             ):
-                if budget == 0:
+                hold = cost_hold(log, now)
+                if hold:
+                    choice = Decision("none", hold)
+                    effective = "none"
+                elif budget == 0:
                     result = "limit"
                 else:
                     decisions.flush()
                     sending = True
                     try:
-                        result = send(
-                            log,
-                            db,
-                            cli,
-                            a,
-                            epoch,
-                            config,
-                            clock,
-                            check,
-                            chat.latest,
-                            claude_dir,
-                            claude_json,
-                            api, settings_history, (str(root), sid, epoch), proof,
-                        )
+                        for retry in range(2):
+                            result = send(
+                                log,
+                                db,
+                                cli,
+                                a,
+                                epoch,
+                                config,
+                                clock,
+                                check,
+                                chat.latest,
+                                claude_dir,
+                                claude_json,
+                                api, settings_history, (str(root), sid, epoch), proof,
+                            )
+                            if result != "cost_clock":
+                                break
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                         result = "unknown"
                     if result in ("unknown", "pending", "unmatched", "race", "failed"):
                         exit_code = 2
                     if result in ("prefix_changed", "prefix_unknown", "api_unknown",
-                                  "api_expired", "daily_limit"):
+                                  "api_expired", "daily_limit", "cost_over",
+                                  "cost_unknown_streak", "cost_clock"):
                         choice = Decision("none", result)
                         effective = "none"
                         result = "observe"
@@ -1004,7 +1060,7 @@ def bot_chats(cli):
 DEFAULT_MESSAGE = "[見張り番] 定期連絡です。作業せず NO_REPLY だけで答えてください。"
 
 
-def settle(log, db, cli, sid, epoch, updated, request, op, delivery):
+def settle(log, db, cli, sid, epoch, updated, request, op, delivery, clock):
     key = (sid, epoch, updated)
     row = db.execute(
         """select j.item_id,j.submitted_at,j.queued
@@ -1050,10 +1106,14 @@ def settle(log, db, cli, sid, epoch, updated, request, op, delivery):
         return "unmatched"
     with log:
         log.execute(
-            """update attempts set result=?,turn_id=? where session_id=? and epoch=? and updated_ms=?""",
-            (result, turns[0][0] if result == "sent" else None, *key),
+            """update attempts set result=?,turn_id=?,cost_done_ms=? where session_id=? and epoch=? and updated_ms=?""",
+            (result, turns[0][0] if result == "sent" else None, clock(), *key),
         )
     return result
+
+
+def week_start(ms):
+    return ms - (ms - 4 * DAY_MS) % WEEK
 
 
 def send(
@@ -1131,6 +1191,11 @@ def send(
     day = now // DAY_MS
     with log:
         log.execute("begin immediate")
+        if week_start(clock()) != week_start(now):
+            return "cost_clock"
+        hold = cost_hold(log, now)
+        if hold:
+            return hold
         if log.execute(
             """select 1 from attempts where session_id=? and epoch=? and updated_ms=?
                union all
@@ -1144,8 +1209,13 @@ def send(
         if used >= DAILY_LIMIT:
             return "daily_limit"
         log.execute(
-            """insert into attempts(session_id,epoch,updated_ms,result,quota_day)
-               values(?,?,?,'unknown',?)""", (*key, day),
+            """insert into attempts(session_id,epoch,updated_ms,result,quota_day,cost_ms,cost_anchor)
+               values(?,?,?,'unknown',?,?,?)""", (*key, day, now, latest[0]),
+        )
+        log.execute(
+            """insert into cost_weeks(provider,week,reservations,status) values('claude',?,1,'open')
+               on conflict(provider,week) do update set reservations=reservations+1""",
+            (week_start(now),),
         )
         log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     reply = cli(
@@ -1180,7 +1250,7 @@ def send(
             where session_id=? and epoch=? and updated_ms=?""",
             (request, op, delivery, *key),
         )
-    return settle(log, db, cli, *key, request, op, delivery)
+    return settle(log, db, cli, *key, request, op, delivery, clock)
 
 
 def load_config(path):
@@ -1416,10 +1486,624 @@ def daemon(args, state):
     return 0
 
 
+COST_PRICES = {
+    "claude-opus-5-5": (400, 500, 800, 20, 2000),
+    "claude-sonnet-5-5": (200, 250, 400, 10, 1000),
+    "claude-sonnet-4-6": (300, 375, 600, 30, 1500),
+    **{"claude-opus-" + v: (500, 625, 1000, 50, 2500) for v in ("5", "4-8", "4-7", "4-6")},
+}
+
+
+class CostRequest(NamedTuple):
+    ns: int
+    model: str
+    tokens: tuple
+
+    @property
+    def price(self):
+        return sum(n * rate for n, rate in zip(self.tokens, COST_PRICES[self.model]))
+
+
+def cost_request(ns, message):
+    usage = message["usage"]
+    total = usage["cache_creation_input_tokens"]
+    creation = usage.get("cache_creation", dict(ephemeral_5m_input_tokens=0,
+                                                ephemeral_1h_input_tokens=0))
+    request = CostRequest(ns, message["model"], (
+        usage["input_tokens"], creation["ephemeral_5m_input_tokens"],
+        creation["ephemeral_1h_input_tokens"], usage["cache_read_input_tokens"],
+        usage["output_tokens"],
+    ))
+
+    if (any(type(n) is not int or n < 0 for n in (*request.tokens, total))
+            or sum(request.tokens[1:3]) != total or request.model not in COST_PRICES):
+        raise ValueError
+    return request
+
+
+HOUR_NS = 3600 * 10**9
+
+
+def benefit(chain):
+    first, last = chain[0], chain[-1]
+    if last.ns - first.ns < HOUR_NS:
+        return 0, 0
+    count = sum(first.tokens[1:4])
+    for prev, current in zip(chain, chain[1:]):
+        if current.model != first.model or not 0 < current.ns - prev.ns < HOUR_NS:
+            return 0, 0
+        count = min(count, current.tokens[3])
+    rates = COST_PRICES[last.model]
+    return count, count * (rates[0] - rates[3])
+
+
+WEEK = 7 * DAY_MS
+NS = 10**6
+
+
+def cost_journal(db, keys):
+    groups = {key: ([], [], []) for key in keys}
+    for i, query in enumerate((
+        "select session_id,epoch,item_id,kind,message_role,root,hidden,turn_completed_at,"
+        "payload_json,sequence from journal_items where kind='turn' or "
+        "(root=1 and (kind='status' or (kind='message' and message_role='user'))) order by sequence",
+        "select session_id,epoch,message_id,item_id,submitted_at,queued from journal_submission_attempts",
+        "select session_id,epoch,message_id,payload_json from journal_send_receipts",
+    )):
+        for sid, epoch, *row in db.execute(query):
+            if (sid, epoch) in groups:
+                if i == 0:
+                    try:
+                        payload = json.loads(row[6], object_pairs_hook=unique_object)
+                        body = payload.get("body") or {}
+                        if not isinstance(body, dict):
+                            raise ValueError
+                    except PREFIX_ERRORS + (AttributeError,):
+                        row[6] = None
+                        groups[sid, epoch][i].append(row)
+                        continue
+                    row[6] = {name: body.get(name) for name in
+                              ("userItemId", "typedBy", "from", "compaction", "command")}
+                groups[sid, epoch][i].append(row)
+    return groups
+
+
+def cost_uid(tid):
+    prefix, _, suffix = tid.removeprefix("legacy:claude:").partition(":")
+    if not suffix or not tid.startswith("legacy:claude:") or not CLAUDE_ID.fullmatch(prefix):
+        raise ValueError
+    return prefix.lower()
+
+
+def finite_number(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError
+    return number
+
+
+def cost_events(path, uid):
+    events = []
+    before = fingerprint(path.lstat())
+    with regular_reader(path) as stream:
+        if fingerprint(os.fstat(stream.fileno())) != before:
+            raise ValueError
+        for line in stream:
+            row = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_nonfinite,
+                             parse_float=finite_number)
+            kind = row.get("type")
+            if row.get("isSidechain") is True or kind not in ("user", "api-request", "assistant"):
+                continue
+            if kind == "user" and row.get("sourceToolAssistantUUID"):
+                continue
+            if row.get("isSidechain", False) is not False or row["sessionId"].lower() != uid:
+                raise ValueError
+            msg = row.get("message")
+            if kind == "assistant" and isinstance(msg, dict):
+                msg = {key: msg.get(key) for key in ("id", "model", "usage")}
+            else:
+                msg = None
+            events.append((timestamp_ns(row["timestamp"]), kind, msg))
+        if fingerprint(path.lstat()) != before:
+            raise ValueError
+    return events
+
+
+def interval_requests(events, seen):
+    if not events or events[0][1] != "user":
+        raise ValueError
+    requests = []
+    start = mid = None
+    last = events[0][0]
+    for ns, kind, msg in events[1:]:
+        if ns < last or kind == "user":
+            raise ValueError
+        if kind == "api-request":
+            if start is not None and (mid is None or ns <= last):
+                raise ValueError
+            start, mid = ns, None
+        else:
+            if start is None or not isinstance(msg["id"], str) or not msg["id"]:
+                raise ValueError
+            request = cost_request(start, msg)
+            if mid is None:
+                mid = msg["id"]
+                if mid in seen:
+                    raise ValueError
+                seen.add(mid)
+                requests.append(request)
+            elif mid != msg["id"] or requests[-1] != request:
+                raise ValueError
+        last = ns
+    if mid is None:
+        raise Incomplete
+    return requests
+
+
+class Incomplete(Exception):
+    pass
+
+
+def in_week(a, end):
+    return a["cost_ms"] is not None and end - WEEK <= a["cost_ms"] < end
+
+
+def cost_paths(directory, uids):
+    paths = {}
+    for project in (directory / "projects").iterdir():
+        if stat.S_ISDIR(project.lstat().st_mode):
+            for path in project.iterdir():
+                if path.suffix == ".jsonl" and path.stem in uids:
+                    if path.stem in paths or not stat.S_ISREG(path.lstat().st_mode):
+                        paths[path.stem] = None
+                    else:
+                        paths[path.stem] = path
+    return paths
+
+
+def observation_limit(rows, journal, end):
+    # The first completion after the last booked wake closes the old week's
+    # attribution, whether that completion was ordinary use or another wake.
+    targets = [a for a in rows if in_week(a, end)]
+    if not targets or any(a["result"] != "sent" for a in targets):
+        return None
+    wanted = {a["turn_id"] for a in targets}
+    turns = [row for row in journal[0] if row[1] == "turn" and row[3]]
+    indices = [i for i, turn in enumerate(turns) if turn[0] in wanted]
+    if len(indices) == len(targets) and indices[-1]+1 < len(turns):
+        return turns[indices[-1]+1][5]
+
+
+def journal_evidence(journal, bound):
+    if bound is None:
+        return journal
+    items, submissions, receipts = journal
+    last = next((r[7] for r in items if r[1] == "turn" and r[5] == bound), None)
+    if last is None:
+        return journal
+    scope = [r for r in items if r[7] <= last]
+    ids = {r[0] for r in scope}
+    refs = {r[6].get("userItemId") for r in scope if r[1] == "turn" and r[6]}
+    for row in items:
+        if row[7] > last and (row[0] in ids or
+                              (row[1] == "turn" and row[6] and row[6].get("userItemId") in refs)):
+            scope.append(row)
+    submissions = [r for r in submissions if r[1] in ids or r[2] is None or r[2] <= bound]
+    ops = {r[0] for r in submissions}
+    return scope, submissions, [r for r in receipts if r[0] in ops]
+
+
+def relevant_attempts(attempts, end, limits):
+    for a in attempts:
+        bound = limits.get((a["session_id"], a["epoch"]))
+        if (bound is None or a["cost_ms"] is None or a["cost_ms"] < end
+                or a["cost_ms"] <= bound):
+            yield a
+
+
+def measure_cost(attempts, db, directory, end, now, limits=None):
+    groups = defaultdict(list)
+    for a in attempts:
+        if a["cost_ms"] is None or a["cost_ms"] <= now:
+            groups[a["session_id"], a["epoch"]].append(a)
+    with db:
+        db.execute("begin")
+        version = db.execute("pragma data_version").fetchone()
+        journal = cost_journal(db, groups)
+    if limits is None:
+        limits = {}
+    uids = {}
+    for key, rows in groups.items():
+        limits[key] = observation_limit(rows, journal[key], end)
+        groups[key] = list(relevant_attempts(rows, end, limits))
+        for a in rows:
+            if in_week(a, end):
+                try:
+                    uids[key] = cost_uid(a["cost_anchor"])
+                except (AttributeError, ValueError):
+                    pass
+                break
+    owners = Counter(uids.values())
+    try:
+        paths = cost_paths(directory, owners) if owners else {}
+    except OSError:
+        paths = {}
+    result = dict(wake=0, saved=0, chains=0, undelivered=0, measured=0,
+                  waiting=False, reasons=Counter(), unknown=0, tokens={}, saved_tokens=0, crossing=0)
+    for key, rows in groups.items():
+        count = sum(in_week(a, end) for a in rows)
+        if not count:
+            continue
+        try:
+            if any(a["result"] in ("pending", "unknown") for a in rows):
+                raise Incomplete
+            uid = uids[key]
+            if owners[uid] != 1 or paths[uid] is None:
+                raise ValueError
+            partial = dict(result, tokens={}, measured=0, undelivered=0)
+            measure_group(rows, journal[key], paths[uid], end, now, partial)
+            for model, counts in partial["tokens"].items():
+                totals = result["tokens"].setdefault(model, [0]*5)
+                for j, n in enumerate(counts):
+                    totals[j] += n
+            for field in ("measured", "undelivered"):
+                result[field] += partial[field]
+            for field in ("chains", "wake", "saved", "saved_tokens", "crossing"):
+                result[field] = partial[field]
+        except (Incomplete, OSError, KeyError, json.JSONDecodeError):
+            result["waiting"] |= now < end + DAY_MS
+            result["reasons"]["incomplete"] += count
+        except PREFIX_ERRORS + (AttributeError,):
+            result["reasons"]["invalid"] += count
+        else:
+            continue
+        result["unknown"] += count
+    if db.execute("pragma data_version").fetchone() != version:
+        with db:
+            db.execute("begin")
+            fresh = cost_journal(db, groups)
+            if any(journal_evidence(journal[key], limits[key]) != journal_evidence(fresh[key], limits[key])
+                   for key in groups):
+                raise BlockingIOError
+    if result["unknown"]:
+        for field in ("wake", "saved", "chains", "tokens", "saved_tokens", "crossing"):
+            result[field] = None
+    return result
+
+
+def deliveries(items, submissions, receipts, rows, end, now):
+    users, turns, references, operations, aliases = (defaultdict(list) for _ in range(5))
+    timeline, marks = [], []
+    for item, kind, role, root, hidden, completed, body, seq in items:
+        if kind == "message" and role == "user" and root:
+            users[item].append((seq, hidden, body))
+        elif kind == "status" and root and not hidden and (body or {}).get("compaction") is not None:
+            marks.append(seq)
+        elif kind == "turn":
+            ref = (body or {}).get("userItemId")
+            references[ref].append(item)
+            if root:
+                turns[item].append(len(timeline))
+                timeline.append((item, completed, ref, seq, hidden))
+    submitted_items = Counter(row[1] for row in submissions)
+    for op, item, submitted, queued in submissions:
+        operations[op].append((item, submitted, queued))
+    for op, payload in receipts:
+        alias = json.loads(payload, object_pairs_hook=unique_object).get("providerItemId")
+        if alias:
+            aliases[op].append(alias)
+    original_users = {item: tuple(entries) for item, entries in users.items()}
+    for op, entries in operations.items():
+        if len(aliases[op]) > 1:
+            raise ValueError
+        for item, _, _ in entries:
+            for alias in aliases[op]:
+                if alias != item:
+                    users[alias].extend(original_users.get(item, ()))
+    # Follow the chain backwards from the week's anchors. An unrelated earlier
+    # chain may have been unmeasurable without affecting this one.
+    by_turn = defaultdict(list)
+    for a in rows:
+        if a["cost_ms"] is None:
+            continue
+        if a["turn_id"]:
+            by_turn[a["turn_id"]].append(a)
+        elif a["op"] and len(operations[a["op"]]) == 1:
+            item = operations[a["op"]][0][0]
+            for ref in {item, *aliases[a["op"]]}:
+                if len(references[ref]) == 1:
+                    by_turn[references[ref][0]].append(a)
+    frontier = [a["cost_anchor"] for a in rows if in_week(a, end)]
+    needed = set()
+    while frontier:
+        tid = frontier.pop()
+        if tid not in needed:
+            needed.add(tid)
+            frontier.extend(a["cost_anchor"] for a in by_turn[tid])
+    wakes, absent, ignored = {}, [], set()
+    for a in rows:
+        if a["cost_ms"] is None:
+            if a["result"] in ("pending", "unknown"):
+                raise Incomplete
+            continue
+        if a["cost_ms"] < end-WEEK and a["cost_anchor"] not in needed:
+            continue
+        op = a["op"]
+        if not operations[op] or not turns[a["cost_anchor"]] or a["cost_done_ms"] is None:
+            raise Incomplete
+        (item, submitted, queued), = operations[op]
+        if submitted_items[item] != 1:
+            raise ValueError
+        if not users[item]:
+            raise Incomplete
+        (seq, hidden, body), = users[item]
+        if body is None:
+            raise Incomplete
+        if (not op or hidden or body.get("typedBy") is not None or body.get("from") is not None
+                or queued not in (0, 1) or len(aliases[op]) > 1
+                or not 0 < a["cost_ms"] <= submitted <= a["cost_done_ms"] <= now):
+            raise ValueError
+        anchor, = turns[a["cost_anchor"]]
+        if timeline[anchor][1] > a["cost_ms"] or seq <= timeline[anchor][3]:
+            raise ValueError
+        matches = [t for ref in {item, *aliases[op]} for t in references[ref]]
+        if a["result"] == "sent":
+            if not matches:
+                raise Incomplete
+            if queued or a["delivery"] != "admitted_submitted" or matches != [a["turn_id"]]:
+                raise ValueError
+        elif a["result"] not in ("failed", "race"):
+            raise ValueError
+        if not matches:
+            if queued:
+                raise Incomplete
+            if item in ignored:
+                raise ValueError
+            ignored.add(item)
+            absent.append((anchor, a))
+            continue
+        tid, = matches
+        index, = turns[tid]
+        if index <= anchor or tid in wakes or (index != anchor + 1 and a["result"] == "sent"):
+            raise ValueError
+        wakes[tid] = (a, submitted)
+    inputs = sorted(seq for item, entries in original_users.items() if item not in ignored
+                    for seq, _, _ in entries)
+    return timeline, users, inputs, wakes, absent, marks
+
+
+def measure_group(rows, journal, path, end, now, result):
+    timeline, users, inputs, wakes, absent, marks = deliveries(*journal, rows, end, now)
+    uid = cost_uid(next(a["cost_anchor"] for a in rows if in_week(a, end)))
+    events = cost_events(path, uid)
+    seen = set()
+    pos = 0
+    chain = []
+    stops = {}
+    owner = None
+    baseline = False
+    targets = {a["cost_anchor"] for a in rows if in_week(a, end)}
+    targets.update(t for t, (a, _) in wakes.items() if in_week(a, end))
+    first = next(i for i, t in enumerate(timeline) if t[0] in targets)
+    while first and timeline[first][0] in wakes:
+        first -= 1
+    last = max(i for i, t in enumerate(timeline) if t[0] in targets)
+    previous = timeline[first-1][1] if first else 0
+    while pos < len(events) and events[pos][0] <= previous * NS:
+        pos += 1
+    for i in range(first, len(timeline)):
+        tid, completed, ref, seq, hidden = timeline[i]
+        if i > last and not absent:
+            if not owner or (pos < len(events) and events[pos][0] >= chain[-1].ns + HOUR_NS):
+                break
+        if completed is None or completed > now or not users[ref]:
+            raise Incomplete
+        (user_seq, user_hidden, body), = users[ref]
+        if body is None:
+            raise Incomplete
+        before = timeline[i-1][3] if i else -1
+        if inputs[bisect_right(inputs, before):bisect_right(inputs, seq)] != [user_seq]:
+            raise ValueError
+        if (hidden or user_hidden or user_seq >= seq or cost_uid(tid) != uid
+                or not previous < completed <= now):
+            raise ValueError
+        stop = pos
+        while stop < len(events) and events[stop][0] <= completed * NS:
+            stop += 1
+        if stop == pos:
+            raise Incomplete
+        requests = interval_requests(events[pos:stop], seen)
+        stops[i] = stop
+        compact = (body.get("command") or {}).get("name") == "compact"
+        if compact or (i and bisect_right(marks, seq) != bisect_right(marks, timeline[i-1][3])):
+            chain = []
+            baseline = False
+        if tid in wakes:
+            a, submitted = wakes[tid]
+            if events[pos][0] < submitted * NS or compact:
+                raise ValueError
+            current = in_week(a, end)
+            if current:
+                if not owner:
+                    result["chains"] += 1
+                result["measured"] += 1
+                for q in requests:
+                    result["wake"] += q.price
+                    totals = result["tokens"].setdefault(q.model, [0]*5)
+                    for j, n in enumerate(q.tokens):
+                        totals[j] += n
+            if owner and not current:
+                result["crossing"] += 1
+            owner = current
+            chain.extend(requests)
+        else:
+            if owner:
+                if requests[0].ns >= end * NS:
+                    result["crossing"] += 1
+                if baseline:
+                    count, saved = benefit(chain + requests[:1])
+                    result["saved_tokens"] += count
+                    result["saved"] += saved
+            owner = False
+            baseline = not compact
+            chain = [] if compact else requests[-1:]
+        pos, previous = stop, completed
+    for anchor, a in absent:
+        if not in_week(a, end):
+            continue
+        stop = stops[anchor]
+        if stop < len(events) and events[stop][0] <= a["cost_done_ms"] * NS:
+            raise ValueError
+        result["undelivered"] += 1
+    if absent and (pos < len(events) or inputs[-1] > timeline[-1][3]):
+        raise Incomplete
+    if owner:
+        expiry = chain[-1].ns + HOUR_NS
+        orphan = inputs[-1] > timeline[-1][3] and pos == len(events)
+        if orphan or now * NS < expiry or (pos < len(events) and events[pos][0] < expiry):
+            raise Incomplete
+
+
+def report_base(week):
+    return dict(provider="claude", week=week, end=week+WEEK, rule="claude-2026-12-18",
+                unit="1e-8 USD", partial=False, reservations=0, measured=0, undelivered=0,
+                unknown=0, chains=0, tokens={}, saved_tokens=0, crossing=0, wake=0, saved=0,
+                status="empty", reasons={}, decided_ms=None, cost_late=None, stop=None,
+                resumed_ms=None, manual=False)
+
+
+def cost_snapshot(log, week, limits=None):
+    count, = log.execute("""select reservations from cost_weeks where provider='claude'
+                           and week=? and status='open'""", (week,)).fetchone()
+    previous = log.execute("""select status from cost_weeks
+        where provider='claude' and week=?""", (week-WEEK,)).fetchone()
+    first, = log.execute("select min(week) from cost_weeks where provider='claude'").fetchone()
+    cursor = log.execute("""
+        with targets as (
+            select session_id,epoch,max(cost_done_ms) as terminal
+            from attempts where cost_ms>=? and cost_ms<? group by session_id,epoch
+        )
+        select a.session_id,a.epoch,a.updated_ms,a.result,a.request,a.op,a.delivery,a.turn_id,
+               a.cost_ms,a.cost_anchor,a.cost_done_ms from targets t join attempts a
+            on a.session_id=t.session_id and a.epoch=t.epoch
+        where a.cost_ms is null or a.cost_ms < ? or a.cost_ms <= t.terminal+3600000
+        order by a.session_id,a.epoch,a.updated_ms""", (week, week+WEEK, week+WEEK))
+    names = [c[0] for c in cursor.description]
+    rows = list(relevant_attempts((dict(zip(names, row)) for row in cursor), week+WEEK, limits or {}))
+    if count != sum(in_week(a, week+WEEK) for a in rows):
+        raise ValueError
+    return count, previous, first == week, rows
+
+
+def weekly_cost(args, path, now):
+    with closing(readonly(path)) as log, log:
+        log.execute("pragma busy_timeout=0")
+        log.execute("begin")
+        candidate = log.execute(OPEN_WEEK).fetchone()
+        latest = week_start(now)-WEEK
+        if not candidate or candidate[0] > latest:
+            existing = log.execute("""select report from cost_weeks
+                where provider='claude' and week=?""", (latest,)).fetchone()
+            return json.loads(existing[0]) if existing else report_base(latest)
+        week = candidate[0]
+        if now < week + WEEK + 65*MINUTE:
+            raise Incomplete
+        snapshot = cost_snapshot(log, week)
+    count, previous, partial, attempts = snapshot
+    limits = {}
+    root = args.orca_dir or Path.home() / "Library/Application Support/Orca"
+    directory = args.claude_dir or Path.home() / ".claude"
+    try:
+        with closing(readonly(root / "agent-session-domain.db")) as db:
+            db.execute("pragma busy_timeout=0")
+            values = measure_cost(attempts, db, directory, week+WEEK, now, limits)
+    except sqlite3.Error as error:
+        if database_busy(error):
+            raise BlockingIOError from error
+        values = dict(waiting=now < week+WEEK+DAY_MS, wake=None, saved=None, unknown=count,
+                      reasons={"source": count}, tokens=None, saved_tokens=None, crossing=None,
+                      chains=None)
+    snapshot = count, previous, partial, list(relevant_attempts(attempts, week+WEEK, limits))
+    if values.pop("waiting"):
+        raise Incomplete
+    a, b = values["wake"], values["saved"]
+    status = "unknown" if a is None else "over" if a > b else "under" if a < b else "equal"
+    report = report_base(week)
+    report.update(values, reservations=count, partial=partial, status=status, manual=status=="equal")
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True, timeout=0)) as log, log:
+        log.execute("begin immediate")
+        current = log.execute(OPEN_WEEK).fetchone()
+        if not current or current[0] != week or snapshot != cost_snapshot(log, week, limits):
+            raise BlockingIOError
+        report.update(stop=stop_reason(log, week, status), decided_ms=wall_ms(), cost_late=current[1])
+        log.execute("""update cost_weeks set status=?, report=?, decided_ms=?, stop=?
+            where provider='claude' and week=?""",
+            (status, json.dumps(report), report["decided_ms"], report["stop"], week))
+    return report
+
+
+def resume_cost(args, path):
+    if not args.config or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", args.resume_cost):
+        raise ValueError
+    date = datetime.strptime(args.resume_cost, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    week = int(date.timestamp()) * 1000
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True, timeout=0)) as log, log:
+        log.execute("begin immediate")
+        stopped = log.execute(STOP_WEEK).fetchone()
+        if not stopped or stopped[0] != week or load_config(args.config).get("send") is not False:
+            raise ValueError
+        now = wall_ms()
+        log.execute("""update cost_weeks set resumed_ms=?,report=json_set(report,'$.resumed_ms',?)
+            where provider='claude' and week=?""", (now, now, week))
+    return 0
+
+
+def database_busy(error):
+    return getattr(error, "sqlite_errorcode", 0) & 255 in (5, 6) or "locked" in str(error)
+
+
+def cost_command(args, state):
+    try:
+        load_config(args.config)
+        path = state / "keeper.sqlite3"
+        if not path.is_file():
+            raise ValueError
+        private_state(state)
+        resume = args.resume_cost is not None
+        with (state / ("tick.lock" if resume else "cost.lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if resume:
+                return resume_cost(args, path)
+            report = weekly_cost(args, path, wall_ms())
+        print(json.dumps(report), flush=True)
+        return 2 if report["status"] in ("over", "unknown") else 0
+    except (BlockingIOError, Incomplete):
+        print("cache-keeper: cost pending", file=sys.stderr)
+        return 75
+    except sqlite3.Error as error:
+        if database_busy(error):
+            print("cache-keeper: cost busy", file=sys.stderr)
+            return 75
+    except PREFIX_ERRORS + (AttributeError,):
+        pass
+    print("cache-keeper: cost unavailable", file=sys.stderr)
+    return 1
+
+
+class KeeperParser(argparse.ArgumentParser):
+    def error(self, message):
+        if any(arg.split("=")[0] in ("--weekly-cost", "--resume-cost") for arg in sys.argv):
+            message = "invalid cost arguments"
+        super().error(message)
+
+
 def main():
     os.umask(0o077)
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--daemon", action="store_true")
+    parser = KeeperParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--daemon", action="store_true")
+    mode.add_argument("--weekly-cost", action="store_true")
+    mode.add_argument("--resume-cost")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--orca-cli", default=DEFAULT_CLI)
     parser.add_argument("--orca-dir", type=Path)
@@ -1428,6 +2112,8 @@ def main():
     parser.add_argument("--claude-json", type=absolute_path)
     args = parser.parse_args()
     state = args.state_dir or Path.home() / ".local/state/cache-keeper"
+    if args.weekly_cost or args.resume_cost is not None:
+        return cost_command(args, state)
     if args.daemon:
         try:
             return daemon(args, state)

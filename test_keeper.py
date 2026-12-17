@@ -398,6 +398,11 @@ class Tick(TickFixture):
 
         self.cli = submit
         self.tick(**opts)
+        attempt, = self.rows("attempts")
+        self.assertEqual((attempt["cost_ms"], attempt["cost_done_ms"], attempt["cost_anchor"]),
+                         (NOW, NOW, "turn:initial"))
+        week, = self.rows("cost_weeks")
+        self.assertEqual((week["reservations"], week["status"]), (1, "open"))
         self.assertEqual(
             self.rows("sends"),
             [
@@ -773,6 +778,8 @@ class DailyLimit(TickFixture):
         self.tick(send=False)
         rows = self.rows("attempts")
         self.assertEqual([r.pop("quota_day") for r in rows], [23148] * 23)
+        for name in ("cost_ms", "cost_anchor", "cost_done_ms"):
+            self.assertEqual([r.pop(name) for r in rows], [None] * 23)
         self.assertEqual(rows, before)
         with sqlite3.connect(self.path) as db:
             db.execute("""insert into attempts(session_id,epoch,updated_ms,result)

@@ -1293,7 +1293,7 @@ class Command(PrefixFixture):
                 ),
                 (
                     "attempts",
-                    "session_id epoch updated_ms result request op delivery turn_id quota_day",
+                    "session_id epoch updated_ms result request op delivery turn_id quota_day cost_ms cost_anchor cost_done_ms",
                     0,
                     3,
                 ),

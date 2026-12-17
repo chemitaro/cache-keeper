@@ -11,6 +11,8 @@ Orca のローカルの会話を5分ごとに巡回し、プロンプトキャ�
 | ファイル | 内容 |
 |---|---|
 | `keeper.py` | 本体。既定は1回の起動で1巡だけ巡回して終了する。`--daemon` を付けると常駐し、壁時計の5分ごとに巡回する。標準ライブラリだけを使う |
+| `test_cost.py` | 合成記録による週次費用・停止・再開の試験 |
+| `com.chemitaro.cache-keeper.cost.plist.template` | 週次費用を毎時確認する別ジョブ |
 | `test_keeper.py` | 合成のデータベースと偽の Orca CLI を使う試験 |
 | `test_prefix_change.py` | 合成の Claude Code の記録と仮の設定ファイルを使う、先頭の変更の検査の試験 |
 | `test_schedule.py` | 仮想の時計、偽の CLI、合成のデータベースを使う、常駐・CLI の上限・判断の一括保存・巡回の記録の試験 |
@@ -104,6 +106,7 @@ LaunchAgent は `KeepAlive` で常駐を保ち、終了すると終了値にか�
 - 同じ会話・世代で、同じ更新時刻にも同じ完了ターンにも、まだ送信を試みていない（試みていれば `duplicate`）。更新時刻だけが変わっても、同じ完了ターンには再び送らない。予約は両方を台帳に一度に確定してから送り、送信が失敗・中断しても消さない。
 - その巡回でまだ10件送っていない。
 - 同じ会話の当日の予約が24件未満。世代・役割・提供元・プロセスが変わっても `session_id` で合算し、`always` でも解除できません。日次上限だけを外す設定はありません。
+- 週次費用の未解除の停止がなく、時計逆行による未来の未集計週がない。
 
 ### 日次上限と再開
 
@@ -229,6 +232,8 @@ Claude Code は、読み込んだ設定による道具の許可と MCP の構成
 
 | 引数 | 省略したとき | 指定したとき |
 |---|---|---|
+| `--weekly-cost` | 集計しない | 週次費用を判定・再表示する。送信しない |
+| `--resume-cost YYYY-MM-DD` | 解除しない | 最古の停止を解除する。明示した設定で送信無効が必要 |
 | `--daemon` | 1巡して終了する | 常駐し、5分ごとの予定で巡回する |
 | `--orca-cli` | `/Applications/Orca.app/Contents/Resources/bin/orca` | その実行ファイルを使う |
 | `--orca-dir` | `~/Library/Application Support/Orca` | `agent-session-domain.db` と `orchestration.db` の親ディレクトリ |
@@ -240,7 +245,7 @@ Claude Code は、読み込んだ設定による道具の許可と MCP の構成
 - `--config` を省いた手動の実行は、送信できる設定ファイルがあっても読まずに観測だけを行います。常駐の plist は `--config ~/.config/cache-keeper/config.json` の絶対パスと `--daemon` を明示します。
 - 指定した値はそのまま使い、失敗しても既定の場所で再試行しません。絶対パスで指定してください。`--claude-dir` と `--claude-json` は絶対パスでなければ終了値 `2` で終わります。`--claude-dir` の指定先がなければ、検査する会話は `prefix_unknown` で保留されます。`--claude-json` の指定先がなければ MCP の設定がないものとして扱います。
 - `--claude-dir` と `--claude-json` は別々に既定へ戻ります。Claude Code の設定を既定と違う場所に置いている場合は両方を確かめ、常駐の plist にも同じ引数を足してください（旧版からの移行では手順6で引き継ぎます）。例：`python3 -B keeper.py --claude-dir /path/to/claude-config --claude-json /path/to/claude.json`
-- 比較用のハッシュ、Claude の記録や設定の内容、パス、Claude の識別子は記録にも出力にも残しません。
+- 先頭の比較用ハッシュ、会話本文や設定の内容、パスは出力しません。台帳内の対応付けに使う識別子は週次報告には含めません。
 - `--orca-cli` には信頼できる実行ファイルだけを指定してください。
 - 台帳と排他は状態ディレクトリごとです。同じ Orca を複数の状態ディレクトリから巡回しないでください。記録の読み手にも同じ状態ディレクトリを設定します。
 
@@ -347,11 +352,100 @@ launchctl print gui/$(id -u)/com.chemitaro.cache-keeper
 
 `launchctl print` の `state = running` と、次の予定から `schedule.jsonl` に `start` と `finish` が追記されることで常駐を確かめます。常駐は予定の間も待機して動き続けるので、待機中も `running` のままです。
 
-### 5. 送信を有効にする
+### 5. 週次費用のジョブを登録する
+
+先に旧版の送信を止め、未確定の照会を済ませます。旧版と併用しません。新版も `send=false` のまま巡回を一度完了させ、台帳を準備します。初期化は巡回だけが行います。以下はリポジトリ直下で既定の場所を使う例です。常駐版と同じ Python を使い、個別の設定や `--state-dir`、`--orca-dir`、`--claude-dir` を使う場合は、生成時の引数と手動実行の両方を常駐版にそろえてください。
+
+<!-- cost-install -->
+```sh
+(
+set -eu
+label=com.chemitaro.cache-keeper.cost
+domain=gui/$(id -u)
+generated="$HOME/.config/cache-keeper/$label.plist"
+dest="$HOME/Library/LaunchAgents/$label.plist"
+test ! -e "$dest" && test ! -L "$dest" || exit 1
+if launchctl print "$domain/$label" >/dev/null 2>&1; then exit 1; fi
+python3 -IB - "$generated" <<'PY'
+import json, plistlib, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+config = out.parent / "config.json"
+keeper = Path.cwd().resolve() / "keeper.py"
+if sys.version_info < (3, 10) or not keeper.is_file() or json.loads(config.read_text()).get("send") is not False:
+    sys.exit("Python と本体、送信停止を確認してください")
+job = plistlib.loads(Path(out.name + ".template").read_bytes())
+paths = {"__PYTHON__": sys.executable, "__KEEPER__": str(keeper), "__CONFIG__": str(config)}
+job["ProgramArguments"] = [paths.get(a, a) for a in job["ProgramArguments"]]
+with out.open("xb") as f:
+    plistlib.dump(job, f)
+PY
+plutil -lint "$generated"
+mkdir -p "$HOME/Library/LaunchAgents"
+install -m 644 "$generated" "$dest"
+launchctl bootstrap "$domain" "$dest"
+launchctl print "$domain/$label"
+)
+```
+
+このジョブはログイン時と3600秒ごとに一度だけ動きます。常時 running である必要はありません。スリープ中や実行中に機会を逃した場合は次の起動で追いつきます。登録後は実行回数と最終終了値を確認し、次の手動実行の JSON と台帳を照合します。毎週月曜01:05 UTC 以降の最初の実行後にも確認します。
+
+```sh
+launchctl print gui/$(id -u)/com.chemitaro.cache-keeper.cost
+python3 -IB keeper.py --config "$HOME/.config/cache-keeper/config.json" --weekly-cost
+sqlite3 -readonly "$HOME/.local/state/cache-keeper/keeper.sqlite3" <<'SQL'
+SELECT report FROM cost_weeks WHERE provider='claude' AND status!='open' ORDER BY week DESC LIMIT 4;
+SELECT week,cost_late FROM cost_weeks WHERE provider='claude' AND cost_late IS NOT NULL ORDER BY week DESC;
+SELECT week FROM cost_weeks WHERE provider='claude' AND status='open' ORDER BY week LIMIT 1;
+SELECT date(week/1000,'unixepoch'),stop FROM cost_weeks WHERE provider='claude' AND stop IS NOT NULL AND resumed_ms IS NULL ORDER BY week;
+SQL
+```
+
+- UTC 月曜0時に終了して65分経った最古の未集計週を一回に一週だけ処理します。対象がなければ直近の終了週を再表示します。空週は `empty` で0対0です。初回予約週は部分週です。予約前の旧行は遡って計上しません。
+- 終了値0は `under`、`equal`、`empty` です。同額なら継続を手動で判断し、止めるなら設定を false にします。終了値2で JSON があれば `over`（超過）か `unknown`（欠測）です。JSON のない2は引数を確認します。1なら参照先・設定・権限を修正します。75は競合か観測待ちなので次回を待ちます。
+- 超過は `cost_over`、同一提供元で連続する2暦週の欠測は `cost_unknown_streak` で、新しい予約を止めます。空週は連続を切ります。単発欠測や未集計では送り続けます。既存の配送は取り消せません。強制指定や再起動でも停止は残ります。
+- 週末から24時間以上 open なら巡回が最古の週に一度だけ `cost_late`（初回検知時刻）を記録します。期限どおりの観測待ちでも検知し得ます。標準エラーは保存されるとは限らないので上記 SQL で確認してください。未集計の間は超過を検出できません。登録・終了値を確認し、期限を過ぎた open がなくなるまで手動実行を繰り返します。古い形式で UUID を特定できない場合など、連続欠測の原因は[評価手引き](docs/evaluation.md#週次費用の読み方)に沿って調べます。
+
+#### 停止後の再開
+
+設定に `"send": false` を明記し、進行中の巡回終了を確認します。原因、対策、再開判断を記録し、上の SQL が返す最古の未解除の週初日だけを指定します。日付は例です。
+
+```sh
+python3 -IB keeper.py --config "$HOME/.config/cache-keeper/config.json" --resume-cost 2026-12-14
+```
+
+終了値0なら解除時刻を確認します。失敗時は設定・日付・巡回との競合を確認してください。別の停止が残っていないことを SQL で確かめてから送信設定を戻します。未決着の行は残し、該当会話の `receipt_unknown` は維持します。他の会話は再開できます。過去の欠測は残り、3週連続なら再び止まります。
+
+#### 両ジョブの更新・撤回
+
+送信を無効にして巡回終了を確認し、両方を登録した場合は以下で個別に解除します。エラー時は登録と配置の状態を確認し、解除済みのラベルに重ねて操作しません。退避先を控え、台帳と報告を保全します。
+
+<!-- cost-remove -->
+```sh
+(
+set -eu
+domain=gui/$(id -u)
+dir="$HOME/.config/cache-keeper"
+backup=$(mktemp -d "$dir/jobs.XXXXXX")
+echo "$backup"
+for label in com.chemitaro.cache-keeper com.chemitaro.cache-keeper.cost; do
+  launchctl bootout "$domain/$label"
+  if launchctl print "$domain/$label" >/dev/null 2>&1; then exit 1; fi
+  mv "$HOME/Library/LaunchAgents/$label.plist" "$backup/$label.plist"
+  mv "$dir/$label.plist" "$backup/$label.generated.plist"
+done
+)
+```
+
+更新後は手順3〜5で再登録します。旧版に戻すときは週次の停止が効かないため、旧版での送信は無効のままにします。
+
+### 6. 送信を有効にする
 
 観測の結果と送信記録の読み手を確かめたうえで、設定の `send` と `owner_log_ready` を `true`、`verified` を `["claude"]` にして保存します。次の巡回から反映されます。
 
 ## 停止
+
+週次ジョブも登録済みなら、完全停止と更新には上の「両ジョブの更新・撤回」を使います。以下の解除例は常駐だけの場合です。
 
 停止は二段階です。どちらでも台帳、`stage1.jsonl`、`schedule.jsonl` は消しません。すでに送った定型文や、送信中のものは取り消せません。
 
@@ -506,7 +600,7 @@ tail -n 3 ~/.local/state/cache-keeper/stage1.jsonl
 
 ### 9. 送信の再開を判断する
 
-観測に問題がなく、未確定の送信の照会が終わり（`exit_code` が `2` でない）、送信記録の読み手が動いていることを確かめてから、設定の `send` を `true` に戻します。窓の時計の違う版をまたぐときは、「完了時計の版への切替と戻し」の再開の条件もそろえます。次の巡回から送信します。判断できなければ観測のまま続けるか、次の「旧版へ戻す」に従います。
+「導入」の5で週次ジョブを登録します。観測に問題がなく、未確定の送信の照会が終わり（`exit_code` が `2` でない）、送信記録の読み手が動いていることを確かめてから、設定の `send` を `true` に戻します。窓の時計の違う版をまたぐときは、「完了時計の版への切替と戻し」の再開の条件もそろえます。次の巡回から送信します。判断できなければ観測のまま続けるか、次の「旧版へ戻す」に従います。
 
 ## 旧版へ戻す
 
@@ -546,7 +640,7 @@ backup=~/.config/cache-keeper/backup-<移行の日時>
      && launchctl print "$label"
    ```
 
-5. `launchctl print` と `stage1.jsonl` の追記で旧版の起動を確かめ、移行の9と同じ判断で送信を再開します。
+5. `launchctl print` と `stage1.jsonl` の追記で旧版の起動を確かめ、旧版での送信は無効のままにします。
 
 ## 日次上限の版への切替と戻し
 
@@ -581,6 +675,7 @@ Claude の窓を完了の時計で決める版（この版）と、更新の時�
 
 | ファイル | 内容 |
 |---|---|
+| `cost.lock` | 週次集計同士の排他 |
 | `tick.lock` | 巡回の排他（手動と常駐の巡回で共通） |
 | `daemon.lock` | 常駐同士の排他 |
 | `keeper.sqlite3` | SQLite の台帳（`user_version` が `1`） |
@@ -601,7 +696,9 @@ Claude の窓を完了の時計で決める版（この版）と、更新の時�
 
 `sends` には、送信の試行と会話に入った利用者の入力が一つに対応づけられた時点で、一度だけ行を加えます。応答が成功したかどうかとは独立です。`decisions`（判断）、`attempts`（送信の試行）、`window_attempts`（Claude の完了ごとの送信の予約）は本体の内部用です。版が `0`（新規）なら初期化し、`1` なら継続し、それ以外なら使いません。
 
-内部表 `attempts` の末尾に `quota_day INTEGER` を加えます。Unix ミリ秒を86400000で床除算した UTC 日番号です。送信前に1枠を確定し、失敗・中断・未確定でも返しません。再照会や観測で新規予約は作りません。毎巡、送信処理の前に NULL の全行だけを取り込み時の当日に割り当てます。列追加後に中断しても次巡に再試行し、移行失敗時は送信しません。24件を超える旧履歴も保持します。移行日は実際の送信日や費用の証拠にはなりません。
+週次費用のため `attempts` に予約時刻 `cost_ms`、直前の完了 ID `cost_anchor`、終端確認時刻 `cost_done_ms` を追加します。内部表 `cost_weeks` に提供元と週ごとの予約数・判定・遅延・停止と解除を保存します。旧行に予約時刻は補いません。
+
+内部表 `attempts` に `quota_day INTEGER` を加えます。Unix ミリ秒を86400000で床除算した UTC 日番号です。送信前に1枠を確定し、失敗・中断・未確定でも返しません。再照会や観測で新規予約は作りません。毎巡、送信処理の前に NULL の全行だけを取り込み時の当日に割り当てます。列追加後に中断しても次巡に再試行し、移行失敗時は送信しません。24件を超える旧履歴も保持します。移行日は実際の送信日や費用の証拠にはなりません。
 
 `window_attempts` は `session_id`、`epoch`、`completed_ms`（窓の起点にした完了の時刻）の3列で、すべてが主キーです。送信の前に、`attempts` の同じ更新時刻の予約とこの表の同じ完了の予約がどちらもないときだけ、両方を同じトランザクションで加えます。どちらかがあれば送らず（`duplicate`）、片方だけを加えることもしません。送信が失敗・中断しても予約は消しません。この表を加えても版は `1` のままで、`sends` も変わりません。前の版はこの表を読まず、この版も前の版の予約に完了の時刻を補いません（後述の「完了時計の版への切替と戻し」）。
 
