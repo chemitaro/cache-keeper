@@ -728,6 +728,42 @@ ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
 
 
 class Compatibility(TickFixture):
+    def test_reservations_survive_interruption_and_both_kinds_of_duplicate(self):
+        def interrupt(*args):
+            if args[:2] == ("agent", "wait"):
+                return {}
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                raise OSError
+            return TickFixture.cli(self, *args)
+
+        self.cli = interrupt
+        self.assertEqual(self.tick(**ENABLED), 2)
+        self.agent["updatedAt"] += 1
+        for result in ("unknown", "pending", "failed", "race", "sent"):
+            with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+                db.execute("update attempts set result=?", (result,))
+            unresolved = result in ("unknown", "pending")
+            self.assertEqual(self.tick(**ENABLED), 2 if unresolved else 0)
+            self.assertEqual(self.rows()[-1]["result"], result if unresolved else "duplicate")
+        self.assertEqual(len(self.rows("attempts")), 1)
+        self.agent["updatedAt"] = UPDATED
+        self.turn("next", UPDATED + 1)
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assertEqual(self.rows()[-1]["result"], "duplicate")
+        self.assertEqual(self.rows("window_attempts"), [
+            dict(session_id=SID, epoch=EPOCH, completed_ms=UPDATED)
+        ])
+        self.agent["updatedAt"] += 1
+        self.assertEqual(self.tick(**ENABLED), 2)
+        with self.db:
+            self.db.execute("update journal_chat_state set epoch='next'")
+            self.db.execute("update journal_items set epoch='next'")
+        self.assertEqual(self.tick(**ENABLED), 2)
+        self.assertEqual(len(self.rows("window_attempts")), 3)
+        self.assertEqual(len(self.rows("attempts")), 3)
+        self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), 3)
+
     def test_window_milliseconds(self):
         for start, end in [(53, 59), (54, 58)]:
             for minute, offset, action in [

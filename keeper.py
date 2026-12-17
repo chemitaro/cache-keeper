@@ -90,6 +90,9 @@ def ledger(path):
         CREATE TABLE IF NOT EXISTS attempts(
             session_id TEXT,epoch TEXT,updated_ms INTEGER,result TEXT,request TEXT,
             op TEXT,delivery TEXT,turn_id TEXT,PRIMARY KEY(session_id,epoch,updated_ms));
+        CREATE TABLE IF NOT EXISTS window_attempts(
+            session_id TEXT NOT NULL, epoch TEXT NOT NULL, completed_ms NUMERIC NOT NULL,
+            PRIMARY KEY(session_id,epoch,completed_ms));
         PRAGMA user_version=1;
     """)
     return db
@@ -881,10 +884,14 @@ def send(
         cli.available()
     with log:
         if not log.execute(
-            "insert or ignore into attempts(session_id,epoch,updated_ms,result) values(?,?,?,'unknown')",
-            key,
+            """insert into attempts(session_id,epoch,updated_ms,result)
+            select ?,?,?,'unknown' where not exists (
+                select 1 from window_attempts where session_id=? and epoch=? and completed_ms=?
+            ) on conflict(session_id,epoch,updated_ms) do nothing""",
+            (*key, sid, epoch, completed),
         ).rowcount:
             return "duplicate"
+        log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     reply = cli(
         "agent",
         "send",
