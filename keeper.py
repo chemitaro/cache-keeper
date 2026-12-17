@@ -266,6 +266,7 @@ def reject_nonfinite(value):
 
 def read_launch(path, uid):
     stamps = {}
+    request = response = None
     cwd = None
     before = fingerprint(path.lstat())
     with regular_reader(path) as stream:
@@ -283,6 +284,15 @@ def read_launch(path, uid):
             ):
                 continue
             kind = row.get("type")
+            if kind == "api-request":
+                request = row.get("timestamp")
+                response = None
+                continue
+            if kind == "assistant":
+                message = row.get("message")
+                usage = message.get("usage") if isinstance(message, dict) else None
+                response = row.get("timestamp") if isinstance(usage, dict) and usage else None
+                continue
             if kind == "attachment":
                 attachment = row.get("attachment")
                 if (
@@ -299,25 +309,29 @@ def read_launch(path, uid):
     times = [timestamp_ns(stamp) for stamp in stamps.values()]
     if min(times) <= 0:
         raise ValueError
-    return PrefixStart(max(times), cwd)
+    try:
+        api = (timestamp_ns(request), timestamp_ns(response))
+    except PREFIX_ERRORS:
+        api = (None, None)
+    return PrefixStart(max(times), cwd), api
 
 
-def prefix_start(latest, worktree, directory, now):
-    """Return None for legacy turns, a hold reason on error, or the redraw time and cwd."""
+def launch_evidence(latest, worktree, directory, now):
+    """Legacy turns have no API record. A malformed pair is distinct from legacy."""
     item = latest[0] if latest else None
     if not isinstance(item, str) or not item:
-        return "prefix_unknown"
+        return "prefix_unknown", None
     if not item.startswith("legacy:claude:"):
-        return None
+        return None, None
     uid, _, suffix = item.removeprefix("legacy:claude:").partition(":")
     if not CLAUDE_ID.fullmatch(uid) or not suffix:
-        return "prefix_unknown"
+        return "prefix_unknown", None
     try:
         completed = latest[1]
         if type(completed) not in (int, float) or not math.isfinite(completed):
             raise ValueError
         path = transcript(directory, uid.lower())
-        start = read_launch(path, uid.lower())
+        start, api = read_launch(path, uid.lower())
         if start.ns > min(completed, now) * 1_000_000:
             raise ValueError
         location = Path(start.cwd)
@@ -327,9 +341,13 @@ def prefix_start(latest, worktree, directory, now):
             expected = Path(worktree.partition("::")[2])
             if expected.is_absolute() and not location.samefile(expected):
                 raise ValueError
-        return start
+        return start, api
     except PREFIX_ERRORS:
-        return "prefix_unknown"
+        return "prefix_unknown", None
+
+
+def prefix_start(latest, worktree, directory, now):
+    return launch_evidence(latest, worktree, directory, now)[0]
 
 
 def mapping(data):
@@ -402,7 +420,20 @@ def prefix_changes(start, directory, user):
 def check_prefix(latest, worktree, now, claude_dir, claude_json):
     directory = claude_dir or Path.home() / ".claude"
     user = claude_json or Path.home() / ".claude.json"
-    return prefix_changes(prefix_start(latest, worktree, directory, now), directory, user)
+    start, api = launch_evidence(latest, worktree, directory, now)
+    return prefix_changes(start, directory, user), api
+
+
+def api_hold(api, completed, now, updated, config):
+    if api is None:
+        age = (now - updated) / MINUTE
+        return None if config.get("start", 53) <= age < config.get("end", 59) else "api_unknown"
+    request, response = api
+    if request is None or not 0 < request <= response <= completed * 1_000_000 <= now * 1_000_000:
+        return "api_unknown"
+    if now * 1_000_000 - request >= 3600 * 10**9:
+        return "api_expired"
+    return None
 
 
 INSERT_DECISION = "insert into decisions values(?,?,?,?,?,?,?,?,?,?,?)"
@@ -566,9 +597,10 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
             check = {}
             sending = False
             if effective == "wake" and safety == "ok" and a["agent"] == "claude":
-                hold = check_prefix(
+                hold, api = check_prefix(
                     chat.latest, a.get("worktreeId"), now, claude_dir, claude_json
                 )
+                hold = hold or api_hold(api, chat.latest[1], now, updated, config)
                 if hold:
                     choice = Decision("none", hold)
                     effective = "none"
@@ -598,12 +630,13 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                             chat.latest,
                             claude_dir,
                             claude_json,
+                            api,
                         )
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                         result = "unknown"
                     if result in ("unknown", "pending", "unmatched", "race", "failed"):
                         exit_code = 2
-                    if result in ("prefix_changed", "prefix_unknown"):
+                    if result in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired"):
                         choice = Decision("none", result)
                         effective = "none"
                         result = "observe"
@@ -839,6 +872,7 @@ def send(
     previous=None,
     claude_dir=None,
     claude_json=None,
+    previous_api=None,
 ):
     worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
@@ -865,7 +899,7 @@ def send(
     if previous is not None and (not latest or latest[:2] != previous):
         return "changed"
     if a["agent"] == "claude":
-        hold = check_prefix(latest, worktree, clock(), claude_dir, claude_json)
+        hold, api = check_prefix(latest, worktree, clock(), claude_dir, claude_json)
         if hold:
             return hold
     now = clock()
@@ -880,6 +914,12 @@ def send(
         return "unsafe_c"
     if not start <= (now - a["updatedAt"]) / MINUTE < config.get("end", 59):
         return "expired"
+    if a["agent"] == "claude":
+        hold = api_hold(api, completed, now, a["updatedAt"], config)
+        if hold:
+            return hold
+        if api != previous_api:
+            return "api_unknown"
     if isinstance(cli, Cli):
         cli.available()
     with log:
