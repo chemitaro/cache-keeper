@@ -2,7 +2,7 @@
 
 ## 基点と方式
 
-Phase A の基点は B2 の先頭 `7a272346907fffe9e4480260de5083ede7b2b25c`。B2 が main に入った後、統括が載せ替え時に基点と下記コマンドを更新し、差分を照合して仕様を再固定する。B1〜B2 はこの変更に含めない。
+基点は B2 を含む main `8e34f3f5919d440d097b9681689f5b72bb996df0`（Phase A の基点 7a27234 と同じ tree）。B1〜B2 はこの変更に含めない。
 
 方式は sdd。要件確定時に既存一覧と費用記録で確認できない条件を特定した。設計ではその欠測自体を観測対象とし、計画時点でも実機での取得可否によって今回の合否は変わらない。実験を要する送信経路は後続に分ける。
 
@@ -25,7 +25,7 @@ T、K、C、S、P、W は `python3 -B -m unittest` に順に `test_compact`、`t
 ## 関門
 
 - 途中のコードレビューはなし。最終品質ゲートは載せ替え後の基点から S3 完了候補までの全差分。要件・設計・計画を固定し、functional-correctness、requirements-closure に test-adequacy と security-baseline を加える。仕様・最終の両審査で候補の対象と拒否、費用の上下限・欠測、割り込みの判断、送信・状態追加がないことを確認する。
-- test_commands は順に `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 4d4edc289a4d0d13746bc15f6ab3f693108580e3 HEAD`。後者の B1 先頭は指定された仮値で、最終実行前に統括が main 上の基点に置き換える。両方とも同一候補で終了値0を要する。
+- test_commands は順に `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 8e34f3f5919d440d097b9681689f5b72bb996df0 HEAD`。両方とも同一候補で終了値0を要する。
 - record_paths は `docs/specs/compact/report.md` のみ。最終合格まで `.workbench/review-records/compact/report.md` に蓄積する。仕様合格コミット、記録のパスと SHA-256 を引き継ぎ、最終合格後に記録だけコミットする。
 - second_opinion は none。merge は owner。
 
