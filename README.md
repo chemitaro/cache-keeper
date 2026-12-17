@@ -57,6 +57,18 @@ python3 -B measure_codex.py
 
 測定は毎回全件を読み直します。常駐せず、再実行をやめれば停止できます。設定変更、台帳更新、外部通信、未確定照会、送信、圧縮は行いません。巡回の判断が `wake` でも Codex への送信は無効です。
 
+## Antigravity の手動測定
+
+信頼できる自分の既定の記録を使い、リポジトリのルートで実行します。
+
+```sh
+python3 -B measure_agy.py
+```
+
+終了値0で集計 JSON が1件出ます。`send_enabled=false` と `usage_status=unavailable` を確認し、[評価手引き](docs/evaluation.md#antigravity-の手動測定)に沿って `pairs` と `bands` を読みます。測れるのは Orca の turn 完了間隔です。キャッシュ寿命、費用、便益は不明です。終了値1は入力失敗、2は引数誤りです。停止は再実行をやめるだけです。
+
+判断記録と Orca の DB 本体だけを読み、設定・台帳を変更しません。Antigravity の記録や本文を読まず、外部通信、未確定照会、送信、圧縮、`agy` やアプリの起動を行いません。巡回で `wake` と判断しても Antigravity への送信は無効です。
+
 ## 動き
 
 1巡で次を行います。時刻はすべて Unix ミリ秒で扱います。
