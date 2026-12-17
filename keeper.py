@@ -142,7 +142,21 @@ def turns(db, sid, epoch):
     )
 
 
-def history(log, db, sid, epoch, now, chat):
+def history(log, db, sid, epoch, now, chat, provider="claude"):
+    if provider == "codex":
+        recent = db.execute("""
+            select item_id, turn_completed_at, sequence from journal_items
+            where session_id=? and epoch=? and root=1 and hidden=0 and kind='turn'
+            order by sequence desc limit 2""", (sid, epoch)).fetchall()
+        if not recent:
+            return
+        item, end, seq = recent[0]
+        if (not item or type(end) is not int or not 0 < end <= now or seq is None
+                or len(recent) > 1 and recent[1][2] == seq
+                or db.execute("""select 1 from journal_items where session_id=? and epoch=?
+                    and root=1 and hidden=0 and kind='turn' and item_id<>?
+                    and turn_completed_at>=? limit 1""", (sid, epoch, item, end)).fetchone()):
+            return
     sent = {
         r[0]
         for r in log.execute(
@@ -821,13 +835,15 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
             chat.exclude = sid in config.get("exclude", [])
             chat.always = sid in config.get("always", [])
             if epoch:
-                history(log, db, sid, epoch, now, chat)
+                history(log, db, sid, epoch, now, chat, a["agent"])
             claude = a["agent"] == "claude"
+            completed_clock = a["agent"] in ("claude", "codex")
+            policy = dict(config, start=18, end=24) if a["agent"] == "codex" else config
             window_ms, age = updated, chat.age
-            if claude:
+            if completed_clock:
                 window_ms = chat.latest[1] if chat.latest else None
                 age = chat.completed if valid else None
-            in_range = age is not None and config.get("start", 53) <= age < config.get("end", 59)
+            in_range = age is not None and policy.get("start", 53) <= age < policy.get("end", 59)
             warning = None
             inventory = active
             if chat.streak >= 26 and status == "done" and in_range:
@@ -838,7 +854,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                     warning = "unavailable"
                     inventory = {}
             problem = roles(org, inventory, a, chat)
-            if claude and warning == "unavailable" and not problem:
+            if completed_clock and warning == "unavailable" and not problem:
                 problem = "worker_unknown"
             if warning == "rechecked":
                 warning = (
@@ -858,9 +874,9 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
             else:
                 choice = decide(
                     window,
-                    config.get("start", 53),
+                    policy.get("start", 53),
                     config.get("idle", 180),
-                    config.get("end", 59),
+                    policy.get("end", 59),
                 )
                 if problem and choice.reason in (
                     "recent",
@@ -888,8 +904,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 choice = Decision("none", "receipt_unknown")
                 result = unresolved[0]
                 exit_code = 2
-            control, effective = controls(window, choice, config)
-            if claude and problem and effective == "wake":
+            control, effective = controls(window, choice, policy)
+            if completed_clock and problem and effective == "wake":
                 choice = Decision("none", problem)
                 effective = "none"
             safety = "ok" if safe(chat.completed) else "unsafe_c"
@@ -931,7 +947,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                                 cli,
                                 a,
                                 epoch,
-                                config,
+                                policy,
                                 clock,
                                 check,
                                 org, sid in bots, chat.latest,
@@ -978,7 +994,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 role=chat.role,
                 provider=a["agent"],
                 a=chat.work,
-                window_clock="completed" if claude else "updated",
+                window_clock="completed" if completed_clock else "updated",
                 window_ms=window_ms,
                 window_in_range=in_range,
                 b=chat.age,
@@ -1316,7 +1332,7 @@ def send(
     except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
         return "role_unknown"
     inspected = clock()
-    work_ms = history(log, db, sid, epoch, inspected, chat)
+    work_ms = history(log, db, sid, epoch, inspected, chat, a["agent"])
     latest = chat.latest
     if not latest or latest != previous:
         return "changed"
@@ -1339,7 +1355,7 @@ def send(
         return "unsafe_c"
     if a["updatedAt"] > now:
         return "changed"
-    age = check["send_c"] if a["agent"] == "claude" else (now - a["updatedAt"]) / MINUTE
+    age = check["send_c"]
     if not start <= age < config.get("end", 59):
         return "expired"
     if a["agent"] == "claude":
