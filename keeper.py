@@ -116,6 +116,8 @@ def ledger(path):
             decided_ms INTEGER, stop TEXT, resumed_ms INTEGER,
             PRIMARY KEY(session_id,epoch,updated_ms));
         CREATE UNIQUE INDEX IF NOT EXISTS codex_single ON codex_wakes(state) WHERE state='pending';
+        CREATE INDEX IF NOT EXISTS codex_attempts ON attempts(session_id,epoch,updated_ms)
+            WHERE provider='codex';
         CREATE INDEX IF NOT EXISTS cost_time ON attempts(cost_ms);
         CREATE TABLE IF NOT EXISTS cost_weeks(
             provider TEXT NOT NULL, week INTEGER NOT NULL, reservations INTEGER NOT NULL,
@@ -172,6 +174,11 @@ def history(log, db, sid, epoch, now, chat, provider="claude"):
             (sid, epoch),
         )
     }
+    if provider == "codex":
+        try:
+            sent.update(recovered_codex(log, db, sid, epoch, now))
+        except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
+            return
     work_ms = None
     for index, (turn, completed, compact) in enumerate(turns(db, sid, epoch)):
         if not isinstance(completed, (float, int)) or not math.isfinite(completed) or completed <= 0:
@@ -820,7 +827,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                     exit_code = 2
                 elif settle(log, db, cli, *args, clock) != "sent":
                     exit_code = 2
-            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, AttributeError):
                 exit_code = 2
         codex_dir = codex_dir or Path.home() / ".codex"
         files = CodexFiles(codex_dir)
@@ -833,6 +840,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 "antigravity",
             ):
                 continue
+            a = dict(a)
             sid = a["orcaSessionId"]
             if sid in decisions.pending:
                 decisions.flush()
@@ -871,7 +879,11 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 except (OSError, ValueError, TypeError, KeyError):
                     warning = "unavailable"
                     inventory = {}
-            problem = roles(org, inventory, a, chat)
+            if a["agent"] == "codex" and (
+                    not isinstance(a.get("worktreeId"), str) or not a["worktreeId"]):
+                problem = "role_unknown"
+            else:
+                problem = roles(org, inventory, a, chat)
             if completed_clock and warning == "unavailable" and not problem:
                 problem = "worker_unknown"
             if warning == "rechecked":
@@ -931,6 +943,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 safety = "worker_unknown"
             check = {}
             sending = False
+            api = proof = None
+            codex = a["agent"] == "codex"
             if effective == "wake" and safety == "ok" and a["agent"] == "claude":
                 hold, api, proof = check_prefix(
                     chat.latest, a.get("worktreeId"), now, claude_dir, claude_json,
@@ -945,10 +959,17 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 and safety == "ok"
                 and config.get("send") is True
                 and config.get("owner_log_ready") is True
-                and a["agent"] == "claude"
+                and (claude or codex and config.get("codex_send") is True)
                 and a["agent"] in config.get("verified", [])
             ):
-                hold = cost_hold(log, now)
+                hold = cost_hold(log, now, a["agent"])
+                if codex:
+                    hold = codex_hold(log) or hold
+                    if not hold and budget:
+                        try:
+                            proof = codex_anchor(db, files, sid, epoch, chat.latest, now), now
+                        except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
+                            hold = "codex_evidence"
                 if hold:
                     choice = Decision("none", hold)
                     effective = "none"
@@ -971,23 +992,28 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                                 org, sid in bots, chat.latest,
                                 claude_dir,
                                 claude_json,
-                                api, settings_history, (str(root), sid, epoch), proof,
+                                api, settings_history, (str(root), sid, epoch), proof, files,
                             )
-                            if result != "cost_clock":
+                            if codex or result != "cost_clock":
                                 break
-                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, AttributeError):
                         result = "unknown"
+                    reserved = check.pop("reserved", False)
+                    if codex and reserved:
+                        files.loaded.clear()
+                        resolve_codex(log, db, codex_dir, clock(), files)
                     if result in ("unknown", "pending", "unmatched", "race", "failed"):
                         exit_code = 2
                     if result in ("prefix_changed", "prefix_unknown", "api_unknown",
                                   "api_expired", "daily_limit", "cost_over",
                                   "cost_unknown_streak", "cost_clock", "role_changed",
                                   "role_unknown", "worker_unknown", "dispatch_unknown",
-                                  "recent_input", "input_unknown"):
+                                  "recent_input", "input_unknown", "codex_pending",
+                                  "codex_evidence", "codex_cache_streak"):
                         choice = Decision("none", result)
                         effective = "none"
                         result = "observe"
-                    elif result not in ("changed", "duplicate", "expired", "unsafe_c"):
+                    elif (reserved if codex else result not in ("changed", "duplicate", "expired", "unsafe_c")):
                         budget -= 1
             row = (now, sid, epoch, updated, chat.state, chat.age, chat.work,
                    *choice, False, result)
@@ -996,7 +1022,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                     log.execute(INSERT_DECISION, row)
             hint = (
                 compact_hint(cli, sid)
-                if not config.get("send") and chat.state == "done" and not chat.paused
+                if not codex and not config.get("send") and chat.state == "done" and not chat.paused
                 else None
             )
             record = dict(
@@ -1310,7 +1336,10 @@ def send(
     settings_history=None,
     scope=None,
     previous_proof=None,
+    files=None,
 ):
+    provider = a["agent"]
+    codex = provider == "codex"
     worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
     try:
@@ -1361,6 +1390,13 @@ def send(
         )
         if hold:
             return hold
+    if codex:
+        try:
+            previous_proof, judged = previous_proof
+            if codex_anchor(db, files, sid, epoch, previous, clock()) != previous_proof:
+                return "codex_evidence"
+        except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
+            return "codex_evidence"
     now = clock()
     completed = latest[1] if latest else None
     check["send_ms"] = now
@@ -1394,9 +1430,25 @@ def send(
     day = now // DAY_MS
     with log:
         log.execute("begin immediate")
-        if week_start(clock()) != week_start(now):
+        locked = clock()
+        if week_start(locked) != week_start(now):
             return "cost_clock"
-        hold = cost_hold(log, now)
+        if codex:
+            if locked // DAY_MS != day or day != judged // DAY_MS or not judged <= now <= locked:
+                return "cost_clock"
+            now = locked
+            check.update(send_ms=now, send_c=(now-completed)/MINUTE)
+            if not start <= check["send_c"] < config["end"]:
+                return "expired"
+            chat.age = check["send_c"]
+            chat.work = (now-work_ms)/MINUTE if work_ms is not None else None
+            choice = decide(chat, start, config.get("idle", 180), config["end"])
+            if controls(chat, choice, config)[1] != "wake":
+                return "role_changed"
+            hold = codex_hold(log)
+            if hold:
+                return hold
+        hold = cost_hold(log, now, provider)
         if hold:
             return hold
         if log.execute(
@@ -1414,21 +1466,32 @@ def send(
         hold = input_hold(db, sid, epoch, clock(), now)
         if hold:
             return hold
+        if codex:
+            try:
+                files.read(previous_proof[0], now)
+            except PREFIX_ERRORS:
+                return "codex_evidence"
+            final = clock()
+            if final < now or final // DAY_MS != day or final-completed >= config["end"]*MINUTE:
+                return "cost_clock"
+            reserve_codex(log, key)
         log.execute(
-            """insert into attempts(session_id,epoch,updated_ms,result,quota_day,cost_ms,cost_anchor)
-               values(?,?,?,'unknown',?,?,?)""", (*key, day, now, latest[0]),
+            """insert into attempts(session_id,epoch,updated_ms,result,quota_day,cost_ms,cost_anchor,provider)
+               values(?,?,?,'unknown',?,?,?,?)""", (*key, day, now, latest[0], provider),
         )
         log.execute(
-            """insert into cost_weeks(provider,week,reservations,status) values('claude',?,1,'open')
+            """insert into cost_weeks(provider,week,reservations,status) values(?,?,1,'open')
                on conflict(provider,week) do update set reservations=reservations+1""",
-            (week_start(now),),
+            (provider, week_start(now)),
         )
         log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
+    if codex:
+        check["reserved"] = True
     reply = cli(
         "agent",
         "send",
         "orca_session_id:" + sid,
-        config.get("message", DEFAULT_MESSAGE),
+        DEFAULT_MESSAGE if codex else config.get("message", DEFAULT_MESSAGE),
     )
     r = reply.get("receipt") or {}
     request = r.get("requestId") or (reply.get("mutation") or {}).get("requestId")
@@ -1450,6 +1513,8 @@ def send(
     ):
         return "unknown"
     request, op, delivery = r["requestId"], chat["operationId"], r["delivery"]
+    if codex and not all(isinstance(v, str) and v for v in (request, op, delivery)):
+        return "unknown"
     with log:
         log.execute(
             """update attempts set request=?,op=?,delivery=?,result='pending'
@@ -1460,7 +1525,7 @@ def send(
 
 
 def load_config(path):
-    config = json.loads(path.read_text()) if path else {}
+    config = json.loads(path.read_text(), object_pairs_hook=unique_object) if path else {}
     if not isinstance(config, dict) or set(config) - {
         "send",
         "codex_send",
@@ -2396,6 +2461,51 @@ class CodexSeries:
             self.files.read(uid, self.now)
 
 
+def recovered_codex(log, db, sid, epoch, now):
+    cursor = log.execute("""select a.*,w.state from attempts a left join codex_wakes w
+        using(session_id,epoch,updated_ms) where a.session_id=? and a.epoch=?
+        and a.provider='codex' and a.result in ('race','failed')""", (sid, epoch))
+    names = [column[0] for column in cursor.description]
+    attempts = [dict(zip(names, row)) for row in cursor]
+    if not attempts:
+        return set()
+    series = CodexSeries(db, None, (sid, epoch), now)
+    found = set()
+    for a in attempts:
+        timeline, users, inputs, wakes, absent, _ = deliveries(
+            *series.journal, [a], a["cost_ms"]+1, now)
+        if absent:
+            if a["state"] != "undelivered":
+                raise Incomplete
+            continue
+        tid, = wakes
+        if tid in found or a["state"] == "undelivered":
+            raise ValueError
+        dedicated_turn(timeline, users, inputs, tid)
+        found.add(tid)
+    return found
+
+
+def dedicated_turn(timeline, users, inputs, tid):
+    index, = [i for i, row in enumerate(timeline) if row[0] == tid]
+    _, completed, ref, seq, hidden = timeline[index]
+    (user_seq, _, body), = users[ref]
+    if (not completed or hidden or not index or body["command"]["name"] == "compact"
+            or [v for v in inputs if timeline[index-1][3] < v <= seq] != [user_seq]):
+        raise ValueError
+
+
+def codex_anchor(db, files, sid, epoch, latest, now):
+    series = CodexSeries(db, files, (sid, epoch), now)
+    item, completed = latest
+    uid, turn, stamp, _, requests = series.read(item)
+    if (series.provider[item][1] != completed
+            or next(reversed(files.read(uid, now)[1])) != turn):
+        raise ValueError
+    series.verify()
+    return uid, turn, stamp, requests[-1], series.source
+
+
 def codex_delivery(db, directory, a, now, files=None):
     series = CodexSeries(db, files or CodexFiles(directory), (a["session_id"], a["epoch"]), now)
     timeline, users, inputs, wakes, absent, marks = deliveries(
@@ -2410,13 +2520,11 @@ def codex_delivery(db, directory, a, now, files=None):
         requests = ()
     else:
         tid, = wakes
-        index, = [i for i, row in enumerate(timeline) if row[0] == tid]
-        _, _, ref, seq, hidden = timeline[index]
-        (user_seq, _, _), = users[ref]
-        if hidden or [v for v in inputs if timeline[index-1][3] < v <= seq] != [user_seq]:
-            raise ValueError
-        thread, _, _, start, requests = series.read(tid)
-        if thread != uid or start < wakes[tid][1]:
+        dedicated_turn(timeline, users, inputs, tid)
+        thread, turn_id, _, start, requests = series.read(tid)
+        order = list(series.files.read(uid, now)[1])
+        if (thread != uid or start < wakes[tid][1] or order.index(turn_id) <= order.index(anchor)
+                or a["result"] == "sent" and order.index(turn_id) != order.index(anchor)+1):
             raise ValueError
     series.verify()
     return requests

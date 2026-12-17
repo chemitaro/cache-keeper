@@ -308,3 +308,221 @@ class Weekly(EvidenceFixture):
         with patch.object(k, "codex_events", change):
             self.assertEqual(self.command()[0], 75)
         self.assertEqual(self.rows("cost_weeks")[0]["status"], "open")
+
+
+class Patrol(EvidenceFixture):
+    options = dict(send=True, owner_log_ready=True, verified=["codex"], codex_send=True,
+                   message="[見張り番] test")
+
+    def patrol(self, **changes):
+        return k.tick(self.root, self.state, {**self.options, **changes}, self.cli,
+                      lambda: self.now, codex_dir=self.root)
+
+    def cli(self, *args):
+        if args[:2] == ("agent", "send"):
+            self.calls.append(args)
+            self.assertEqual(args[3:], (k.DEFAULT_MESSAGE,))
+            self.assertEqual(self.rows("codex_wakes")[-1]["state"], "pending")
+            self.add_turn("q", self.now, [9000])
+            self.attempt()
+            self.now += 200
+            return dict(receipt=dict(requestId="req", kind="chat", orcaSessionId=SID,
+                                     delivery="admitted_submitted",
+                                     chat=dict(sessionId=SID, epoch=EPOCH, operationId="op")))
+        if args[:2] == ("agent", "wait"):
+            return dict(requestId="req", orcaSessionId=SID, status="done", turn="own", outcome="success")
+        return super().cli(*args)
+
+    def test_enable_and_settle_once(self):
+        for change in (dict(codex_send=False), dict(send=False), dict(verified=[]),
+                       dict(owner_log_ready=False), dict(exclude=[SID], always=[SID])):
+            self.patrol(**change)
+            self.assertFalse(self.rows("attempts"))
+        self.assertEqual(self.patrol(), 0)
+        self.assertEqual([a["result"] for a in self.rows("attempts")], ["sent"])
+        self.assertEqual(self.rows("codex_wakes")[0]["state"], "hit")
+        self.assertEqual(self.rows("cost_weeks")[0]["provider"], "codex")
+        self.patrol(codex_send=False)
+        self.assertEqual(len(self.rows("attempts")), 1)
+
+    def test_changed_evidence_on_last_list(self):
+        original = self.cli
+
+        def changed(*args):
+            if args == ("agent", "list") and args in self.calls:
+                self.path.write_bytes(self.path.read_bytes()+b"{")
+            return original(*args)
+
+        self.cli = changed
+        self.patrol()
+        self.assertFalse(self.rows("attempts"))
+
+    def test_input_and_mixed_quota(self):
+        self.patrol(codex_send=False)
+        with sqlite3.connect(self.state/"keeper.sqlite3") as log:
+            log.executemany("""insert into attempts(session_id,epoch,updated_ms,result,quota_day)
+                values(?,'older',?,'failed',?)""", [(SID, n, NOW//k.DAY_MS) for n in range(23)])
+        for age in (60000, 60001):
+            with self.db:
+                self.db.execute("update journal_items set payload_json=? where item_id='p'",
+                                (json.dumps(dict(body=dict(typedBy=dict(by="device")),
+                                                 observedAt=NOW-age)),))
+            self.patrol(always=[SID])
+            self.assertEqual(len(self.rows("attempts")), 23+(age > 60000))
+        self.now += 1200000
+        self.agent["updatedAt"] = NOW+200
+        self.patrol(always=[SID])
+        self.assertEqual(self.rows()[-1]["reason"], "daily_limit")
+
+    def test_invalid_response_no_retry(self):
+        original = self.cli
+
+        def broken(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                return {"receipt": "invalid"}
+            return original(*args)
+
+        self.cli = broken
+        self.assertEqual(self.patrol(), 2)
+        self.agent["updatedAt"] += 1
+        self.patrol(always=[SID])
+        self.assertEqual(len(self.rows("attempts")), 1)
+        self.assertEqual(len([a for a in self.calls if a[:2] == ("agent", "send")]), 1)
+        self.assertEqual(self.rows("codex_wakes")[0]["state"], "pending")
+
+    def test_race_turn_is_not_work(self):
+        original = self.cli
+
+        def race(*args):
+            result = original(*args)
+            if args[:2] == ("agent", "wait"):
+                result["turn"] = "shared"
+            return result
+
+        self.cli = race
+        self.patrol()
+        self.now = NOW+1200000
+        self.agent["updatedAt"] = NOW+200
+        self.patrol(codex_send=False)
+        row = self.observations()[-1]
+        self.assertEqual((row["streak"], row["a"]), (1, (2400000-100)/60000))
+
+    def test_finished_and_unknown(self):
+        with self.org:
+            self.org.execute("insert into dispatch_contexts values('d','run',?,'completed',1)", (SID,))
+        self.patrol()
+        self.assertEqual(self.rows()[-1]["reason"], "finished")
+        with self.org:
+            self.org.execute("update dispatch_contexts set status='other'")
+        self.patrol(always=[SID])
+        self.assertFalse(self.rows("attempts"))
+        with self.org:
+            self.org.execute("update dispatch_contexts set status='failed'")
+        self.bots = [dict(name="bot", paused=False)]
+        self.patrol()
+        self.assertEqual(self.rows()[-1]["reason"], "home")
+        self.assertEqual(len(self.rows("attempts")), 1)
+
+    def test_mixed_ten_including_cli_errors(self):
+        with self.db:
+            for n in range(10):
+                sid = f"example-{n}"
+                self.agents.append(dict(self.agent, agent="claude", orcaSessionId=sid,
+                                        updatedAt=NOW-55*k.MINUTE))
+                self.db.execute("insert into journal_chat_state values (?,?)", (sid, EPOCH))
+                self.db.execute("""insert into journal_items values
+                    (?,?,'old','turn',null,1,0,?,'{"body":{}}',1,null,null,null,null)""",
+                                (sid, EPOCH, NOW-55*k.MINUTE))
+        original = self.cli
+
+        def fail(*args):
+            if args[:2] == ("agent", "send"):
+                raise TimeoutError
+            return original(*args)
+
+        self.cli = fail
+        self.patrol(verified=["claude", "codex"])
+        self.assertEqual([r["provider"] for r in self.rows("attempts")], ["codex"]+["claude"]*9)
+        self.assertEqual(self.rows()[-1]["result"], "limit")
+
+    def test_last_list_change_and_no_promotion(self):
+        original = self.cli
+
+        def change(*args):
+            if args == ("agent", "list") and args in self.calls:
+                return dict(agents=[dict(self.agent, state="working")], truncated=False)
+            return original(*args)
+
+        self.cli = change
+        self.patrol(always=[SID])
+        self.assertFalse(self.rows("attempts"))
+        self.agent.update(state="blocked")
+        self.calls.clear()
+        self.patrol(always=[SID])
+        self.assertEqual(self.calls.count(("agent", "list")), 1)
+
+    def test_day_boundary_during_recheck(self):
+        self.now = (NOW//k.DAY_MS+1)*k.DAY_MS-1
+        self.add_turn("edge", self.now-1200000, [8000])
+        self.agent["updatedAt"] = self.now-1200000
+        original = self.cli
+
+        def change(*args):
+            if args == ("agent", "list") and args in self.calls:
+                self.now += 1
+            return original(*args)
+
+        self.cli = change
+        self.patrol()
+        self.assertFalse(self.rows("attempts"))
+
+    def test_live_worker_pulse_and_pause(self):
+        import os
+        with self.org:
+            self.org.execute("insert into runs values('run',?)", (SID,))
+            self.org.execute("insert into dispatch_contexts values('d','run','child','dispatched',1)")
+            self.org.execute("insert into dispatch_contexts values('f','other',?,'completed',2)", (SID,))
+        self.patrol(always=[SID])
+        self.assertEqual(self.rows()[-1]["reason"], "worker_unknown")
+        self.workers = [dict(dispatchId="d", runId="run", dispatchStatus="dispatched",
+                             projection=dict(liveness=dict(verdict="live"), outcome="in_progress"))]
+        pulse = self.root / ".workbench/coordinate/pulse.state.json"
+        pulse.parent.mkdir(parents=True)
+        pulse.write_text(json.dumps(dict(pid=os.getpid(), status="running", run_id="run")))
+        self.patrol(always=[SID])
+        self.assertEqual(self.observations()[-1]["control"], "coord_pulse")
+        pulse.unlink()
+        self.bots = [dict(name="example", paused=True)]
+        self.patrol(always=[SID])
+        self.assertFalse(self.rows("attempts"))
+        self.bots.clear()
+        self.patrol()
+        self.assertEqual(self.rows()[-1]["reason"], "workers")
+        self.assertEqual(len(self.rows("attempts")), 1)
+
+    def test_stops_and_duplicate(self):
+        self.patrol(codex_send=False)
+        with sqlite3.connect(self.state/"keeper.sqlite3") as log:
+            log.execute("""insert into cost_weeks(provider,week,reservations,status,stop)
+                values('codex',?,1,'over','cost_over')""", (k.week_start(NOW)-k.WEEK,))
+            log.execute("""insert into codex_wakes(session_id,epoch,updated_ms,seq,state,stop)
+                values('old','old',1,1,'miss','codex_cache_streak')""")
+        self.patrol(always=[SID])
+        self.assertEqual(self.rows()[-1]["reason"], "codex_cache_streak")
+        with sqlite3.connect(self.state/"keeper.sqlite3") as log:
+            log.execute("update codex_wakes set resumed_ms=?", (NOW,))
+        self.patrol(always=[SID])
+        self.assertEqual(self.rows()[-1]["reason"], "cost_over")
+        with sqlite3.connect(self.state/"keeper.sqlite3") as log:
+            log.execute("update cost_weeks set resumed_ms=?", (NOW,))
+            log.execute("insert into window_attempts values (?,?,?)", (SID, EPOCH, NOW-1199900))
+        self.agent["updatedAt"] += 1
+        self.patrol(always=[SID])
+        self.assertEqual(self.rows()[-1]["result"], "duplicate")
+        self.assertFalse(self.rows("attempts"))
+
+    def test_observation_does_not_read_text_or_rollout(self):
+        with patch.object(k, "codex_events", side_effect=AssertionError):
+            self.patrol(send=False)
+        self.assertFalse(any(call[:2] == ("agent", "read") for call in self.calls))
