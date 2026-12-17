@@ -1,12 +1,17 @@
 import json
 import os
+import signal
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import measure_codex as measure
+import keeper
+from test_keeper import EPOCH, NOW, SID, TickFixture
 
 
 def thread(i):
@@ -116,7 +121,13 @@ class Inputs(unittest.TestCase):
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.link(1)
         self.rollout(1)
+        def sidecars():
+            return {p.name: (p.stat().st_mtime_ns, p.read_bytes())
+                    for p in self.db.parent.iterdir()}
+
+        before = sidecars()
         files, counts = measure.select_inputs(self.home)
+        self.assertEqual(sidecars(), before)
         self.assertFalse(files)
         self.assertTrue(counts["wal"])
         connect = sqlite3.connect
@@ -127,6 +138,117 @@ class Inputs(unittest.TestCase):
 
         with patch.object(sqlite3, "connect", changed), self.assertRaises(OSError):
             measure.select_inputs(self.home)
+
+    def command(self, *args):
+        return subprocess.run([sys.executable, "-B", "measure_codex.py", *args],
+                              env={"HOME": str(self.home), "PATH": ""}, capture_output=True,
+                              cwd=Path(__file__).parent, text=True)
+
+    def test_command(self):
+        self.record()
+        self.link(1)
+        self.link(2)
+        noise = b'{"timestamp":"2026-01-01T00:00:00.100Z","type":"response_item","body":"private"}\n'
+        self.rollout(1).write_bytes(event(0, USE) + noise + event(1, multiple(2)) + b"private")
+        self.rollout(2).write_bytes(event(2, multiple(3)))
+        self.stage.write_bytes(self.stage.read_bytes() + b"{")
+        (self.stage.parent / "keeper.sqlite3").write_bytes(b"private")
+        (self.home / ".config/cache-keeper").mkdir(parents=True)
+        (self.home / ".config/cache-keeper/config.json").write_bytes(b"private")
+
+        def snapshot():
+            return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.home.rglob("*")
+                    if p.is_file()}
+
+        before = snapshot()
+        result = self.command()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        data = json.loads(result.stdout)
+        self.assertEqual(set(data), {"counts", "assumptions", "tables", "markers", "insufficient"})
+        self.assertEqual(data["counts"]["pairs"], 1)
+        self.assertEqual(data["counts"]["unfinished"], 2)
+        self.assertFalse(data["assumptions"]["send"])
+        self.assertEqual(data["tables"]["at_least_1024"][0]["costs"]["30m"]["wake"]["total"],
+                         72000)
+        for secret in ("alpha", "private", thread(1), str(self.home), "2026-01-01", "rollout-"):
+            self.assertNotIn(secret, result.stdout)
+        self.assertEqual(self.command().stdout, result.stdout)
+        self.assertEqual(before, snapshot())
+
+    def test_empty_and_errors(self):
+        for reason in ("no_targets", "no_files", "no_pairs"):
+            result = self.command()
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            data = json.loads(result.stdout)
+            self.assertEqual(data["insufficient"], reason)
+            self.assertFalse(any(data["markers"].values()))
+            if reason == "no_targets":
+                self.record()
+            elif reason == "no_files":
+                self.link(1)
+                self.rollout(1)
+
+        def failure(code, message, *args):
+            result = self.command(*args)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (code, "", message + "\n"))
+
+        failure(2, "usage: python3 -B measure_codex.py", "private")
+        for row in (b"private", b'{"provider":"codex","session_id":null}', b'{"x":NaN}'):
+            self.stage.write_bytes(row + b"\n{}\n")
+            failure(1, "measurement failed")
+        self.stage.unlink()
+        failure(1, "measurement failed")
+        self.stage.touch()
+        self.conn.close()
+        self.db.write_bytes(b"private")
+        failure(1, "measurement failed")
+
+    def test_isolation_and_access_denied(self):
+        self.record()
+        self.link(1)
+        self.rollout(1).write_bytes(event(0, USE) + event(1, multiple(2)))
+        script = """
+import os, runpy, sys
+deny = sys.argv.pop()
+violations = []
+def audit(name, args):
+    if name == 'open' and deny == 'yes' and str(args[0]).endswith('stage1.jsonl'):
+        raise PermissionError('private')
+    if (name.startswith(('socket.', 'subprocess.', 'os.exec', 'os.spawn', 'os.posix_spawn'))
+            or name in ('os.system', 'os.fork', 'tempfile.mkstemp')
+            or (name == 'open' and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT))):
+        violations.append(name)
+        raise RuntimeError
+sys.addaudithook(audit)
+try:
+    runpy.run_path('measure_codex.py', run_name='__main__')
+finally:
+    assert not violations and 'keeper' not in sys.modules
+"""
+        for deny in ("yes", "no"):
+            result = subprocess.run([sys.executable, "-B", "-c", script, deny],
+                                    env={"HOME": str(self.home), "PATH": ""},
+                                    cwd=Path(__file__).parent, capture_output=True, text=True)
+            if deny == "yes":
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (1, "", "measurement failed\n"))
+            else:
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(json.loads(result.stdout)["counts"]["pairs"], 1)
+
+    def test_snapshot(self):
+        self.stage.write_bytes(b"{}\n{}\n")
+        rows = measure.lines(self.stage, {})
+        self.assertEqual(next(rows), b"{}\n")
+        with self.stage.open("ab") as f:
+            f.write(b"{}\n")
+        self.assertEqual(list(rows), [b"{}\n"])
+        rows = measure.lines(self.stage, {})
+        next(rows)
+        self.stage.write_bytes(b"")
+        with self.assertRaises(OSError):
+            list(rows)
 
 
 FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
@@ -246,3 +368,93 @@ class Prices(unittest.TestCase):
             self.assertEqual(amount, dict(total=expected, average=[expected, 2]))
             for value in empty["costs"][key].values():
                 self.assertEqual(value, dict(total=0, average=None))
+
+
+class Patrol(TickFixture):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.umask, os.umask(0o077))
+        home = patch.dict(os.environ, HOME=str(self.root))
+        home.start()
+        self.addCleanup(home.stop)
+        self.options = dict(send=True, owner_log_ready=True, verified=["claude", "codex"],
+                            always=[SID])
+        self.agent["agent"] = "codex"
+
+    def assert_empty(self):
+        for table in ("attempts", "window_attempts", "sends", "cost_weeks"):
+            self.assertEqual(self.rows(table), [], table)
+        self.assertFalse(any(call[:2] == ("agent", "send") for call in self.calls))
+
+    def test_once_and_daemon(self):
+        config = self.root / "config.json"
+        argv = ["keeper.py", "--state-dir", str(self.state), "--orca-dir", str(self.root),
+                "--config", str(config)]
+        due = NOW - NOW % 300000
+        self.agent["updatedAt"] = due - 55 * 60000
+
+        def command(args, **kwargs):
+            data = self.cli(*args[1:-3])
+            return subprocess.CompletedProcess(args, 0, json.dumps(dict(ok=True, result=data)))
+
+        def wait(seconds):
+            if self.now < due:
+                self.now = due
+            else:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+        for enabled in (True, False):
+            config.write_text(json.dumps(dict(self.options, send=enabled)))
+            for mode in ([], ["--daemon"]):
+                self.now = due - 1
+                with patch.object(sys, "argv", argv + mode), patch("time.sleep", wait), \
+                        patch("time.time_ns", lambda: self.now * 1000000), \
+                        patch("subprocess.run", command):
+                    self.assertEqual(keeper.main(), 0)
+                self.assert_empty()
+        self.assertEqual([(r["provider"], r["action"], r["result"]) for r in self.observations()],
+                         [("codex", "wake", "observe")] * 4)
+        self.assertEqual(len(self.rows()), 4)
+
+    def test_provider_changes_at_recheck(self):
+        self.agent["agent"] = "claude"
+
+        def changed(*args):
+            if args == ("agent", "list") and args in self.calls:
+                return dict(agents=[dict(self.agent, agent="codex")], truncated=False)
+            return self.cli(*args)
+
+        self.assertEqual(keeper.tick(self.root, self.state, self.options, changed, lambda: NOW), 0)
+        self.assertEqual(self.rows()[-1]["result"], "changed")
+        self.assert_empty()
+
+    def test_mixed_and_pending(self):
+        self.agent["agent"] = "claude"
+        other = thread(77)
+        self.agents.append(dict(self.agent, agent="codex", orcaSessionId=other))
+        with self.db:
+            self.db.execute("INSERT INTO journal_chat_state VALUES (?,?)", (other, EPOCH))
+            self.db.execute("""INSERT INTO journal_items SELECT ?,epoch,item_id,kind,message_role,
+                root,hidden,turn_completed_at,payload_json,sequence FROM journal_items""", (other,))
+        self.options["always"].append(other)
+
+        def fake(*args):
+            if args[:2] in (("agent", "send"), ("agent", "wait")):
+                self.calls.append(args)
+                raise TimeoutError
+            return self.cli(*args)
+
+        self.assertEqual(keeper.tick(self.root, self.state, self.options, fake, lambda: NOW), 2)
+        for table in ("attempts", "window_attempts"):
+            self.assertEqual([r["session_id"] for r in self.rows(table)], [SID])
+        self.assertEqual([r["result"] for r in self.observations()], ["unknown", "observe"])
+        with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+            db.execute("UPDATE attempts SET request='pending'")
+        self.options["send"] = False
+        self.assertEqual(keeper.tick(self.root, self.state, self.options, fake, lambda: NOW), 2)
+        self.assertEqual([c[2] for c in self.calls if c[1] == "send"], ["orca_session_id:" + SID])
+        self.assertEqual([c[1] for c in self.calls if c[1] in ("send", "wait")], ["send", "wait"])
+        self.assertEqual(len(self.rows("attempts")), 1)
+        self.assertFalse(self.rows("sends"))
+        self.assertEqual([(r["provider"], r["reservations"]) for r in self.rows("cost_weeks")],
+                         [("claude", 1)])

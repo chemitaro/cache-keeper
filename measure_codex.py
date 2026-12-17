@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 
 
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
@@ -33,12 +34,18 @@ def lines(path, counts):
                 yield line
             else:
                 counts["unfinished"] += 1
+        if os.fstat(source.fileno()).st_size < info.st_size:
+            raise OSError
+
+
+def reject_constant(_):
+    raise ValueError
 
 
 def targets(path, counts):
     selected, others = set(), set()
     for line in lines(path, counts):
-        row = json.loads(line)
+        row = json.loads(line, parse_constant=reject_constant)
         session, epoch = row.get("session_id"), row.get("epoch")
         if row.get("provider") == "codex":
             if not isinstance(session, str) or not session:
@@ -259,3 +266,39 @@ def costs(prior, i, c, w, retention):
                 reread=common * write, hit=common * read,
                 difference=common * (write - read),
                 additional=(common - min(common, c)) * (write - read))
+
+
+def report(home):
+    files, counts = select_inputs(home)
+    counts.update(missing=0, repeated=0, breaks=0, pairs=0)
+
+    def observations():
+        for path, session in files.items():
+            for ms, prior, last in pairs(lines(path, counts), counts):
+                counts["pairs"] += 1
+                yield session, ms, prior, last
+
+    tables, markers = summarize(observations())
+    assumptions = dict(send=False, checkpoint_only=True, price_model="GPT-6.3 Astra Standard",
+                       units_per_usd=10_000_000, extra_input=32, output=32,
+                       retention=["30m", "12h"])
+    reason = next(("no_" + key for key in ("targets", "files", "pairs")
+                   if not counts[key]), None)
+    return dict(counts=counts, assumptions=assumptions, tables=tables, markers=markers,
+                insufficient=reason)
+
+
+def main():
+    if len(sys.argv) != 1:
+        print("usage: python3 -B measure_codex.py", file=sys.stderr)
+        return 2
+    try:
+        print(json.dumps(report(Path.home())))
+    except Exception:
+        print("measurement failed", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
