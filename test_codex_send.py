@@ -22,6 +22,13 @@ class Window(TickFixture):
                              ("completed", NOW-age, expected, expected, 1/60000, age/60000))
         self.assertFalse(self.rows("attempts"))
 
+    def test_fractional_milliseconds_are_not_rounded(self):
+        self.agent.update(agent="codex")
+        with self.db:
+            self.db.execute("update journal_items set turn_completed_at=?", (NOW-1200000.5,))
+        self.tick(always=[SID])
+        self.assertEqual(self.observations()[-1]["reason"], "time_unknown")
+
     def test_uncertain_latest_even_always(self):
         self.agent.update(agent="codex")
         self.turn("recent", NOW-1200000)
@@ -359,6 +366,16 @@ class Patrol(EvidenceFixture):
         if args[:2] == ("agent", "wait"):
             return dict(requestId="req", orcaSessionId=SID, status="done", turn="own", outcome="success")
         return super().cli(*args)
+
+    def test_real_completion_clock(self):
+        # Orca stores Unix milliseconds in a REAL column.
+        with self.db:
+            self.db.execute("update journal_items set turn_completed_at=cast(turn_completed_at as real)")
+        self.patrol()
+        row = self.observations()[-1]
+        self.assertEqual((row["window_ms"], row["c"], row["window_in_range"]),
+                         (NOW-1200000+100, (1200000-100)/60000, True))
+        self.assertEqual([a["result"] for a in self.rows("attempts")], ["sent"])
 
     def test_enable_and_settle_once(self):
         for change in (dict(codex_send=False), dict(send=False), dict(verified=[]),
