@@ -2,7 +2,7 @@
 
 ## 基点と方式
 
-基点は C の先頭 `0c6dd154f398e9719aaba972103a791fb63d7fb1`。統括が main への載せ替え時に更新する。方式は sdd。要件の確定前に既存の Claude 限定条件、方式の選択前に読み取り専用で会話世代とファイルの対応、時刻・6計数・累計差を確認した。計画時点で実モデルや実効保持の特定は不要で、試作・介入実験は行わない。
+基点は C を含む main `7c8ca37f08f76b65b008ec631623b909d0b75124`（Phase A の基点 0c6dd15 と同じ tree）。方式は sdd。要件の確定前に既存の Claude 限定条件、方式の選択前に読み取り専用で会話世代とファイルの対応、時刻・6計数・累計差を確認した。計画時点で実モデルや実効保持の特定は不要で、試作・介入実験は行わない。
 
 ## 実装step
 
@@ -23,7 +23,7 @@
 ## 関門
 
 - 途中のコードレビューはなし。最終品質ゲートは載せ替え後の基点から S4 完了候補までの全差分。要件・設計・計画を固定し、functional-correctness、requirements-closure に test-adequacy と security-baseline を加える。仕様・最終の両審査で非送信、本文の非取得・非保存、寿命の判定、単価・費用と公式出典を確認する。
-- test_commands は `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 0ea4d50dfdeabc8c6eac138dacabb7875b16b55a HEAD`。後者は統括指定の暫定値（B1 の先頭）。載せ替え後に統括が両方の基点表記を main の実基点に更新してからゲートを実行し、同一候補で両方の終了値0を要する。
+- test_commands は `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 7c8ca37f08f76b65b008ec631623b909d0b75124 HEAD`。同一候補で両方の終了値0を要する。
 - record_paths は `docs/specs/codex/report.md` のみ。最終合格まで `.workbench/review-records/codex/report.md` に蓄積し、仕様合格コミット、記録のパスと SHA-256 を引き継ぐ。最終合格後に記録だけコミットする。
 - second_opinion は none。merge は owner。
 
