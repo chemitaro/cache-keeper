@@ -177,6 +177,7 @@ def history(log, db, sid, epoch, now, chat):
     elif isinstance(mark[0], (int, float)) and 0 < mark[0] <= now:
         chat.mark_ms = mark[0]
         chat.compacted = work_ms is None or mark[0] > work_ms
+    return work_ms
 
 
 def safe(age):
@@ -877,7 +878,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                                 config,
                                 clock,
                                 check,
-                                chat.latest,
+                                org, sid in bots, chat.latest,
                                 claude_dir,
                                 claude_json,
                                 api, settings_history, (str(root), sid, epoch), proof,
@@ -890,7 +891,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                         exit_code = 2
                     if result in ("prefix_changed", "prefix_unknown", "api_unknown",
                                   "api_expired", "daily_limit", "cost_over",
-                                  "cost_unknown_streak", "cost_clock"):
+                                  "cost_unknown_streak", "cost_clock", "role_changed",
+                                  "role_unknown", "worker_unknown", "dispatch_unknown"):
                         choice = Decision("none", result)
                         effective = "none"
                         result = "observe"
@@ -1144,7 +1146,9 @@ def send(
     config,
     clock,
     check,
-    previous=None,
+    org,
+    was_bot,
+    previous,
     claude_dir=None,
     claude_json=None,
     previous_api=None,
@@ -1154,13 +1158,19 @@ def send(
 ):
     worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
-    fresh = cli("agent", "list")
-    matches = [v for v in fresh["agents"] if v.get("orcaSessionId") == sid]
+    try:
+        active = workers(cli)
+        bots = bot_chats(cli)
+        fresh = cli("agent", "list")
+        matches = [v for v in fresh["agents"] if v.get("orcaSessionId") == sid]
+        truncated = fresh["truncated"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "role_unknown"
     generation = db.execute(
         "select epoch from journal_chat_state where session_id=?", (sid,)
     ).fetchone()
     if (
-        fresh["truncated"]
+        truncated is not False
         or len(matches) != 1
         or generation != (epoch,)
         or type(matches[0].get("updatedAt")) is not int
@@ -1174,12 +1184,24 @@ def send(
         return "changed"
     key = (sid, epoch, a["updatedAt"])
     start = config.get("start", 53)
-    latest = turns(db, sid, epoch).fetchone()
-    if previous is not None and (not latest or latest[:2] != previous):
+    if was_bot and sid not in bots:
+        return "role_unknown"
+    chat = Chat(sid, "done", None)
+    chat.home, chat.paused = bots.get(sid, (False, False))
+    chat.always = sid in config.get("always", [])
+    chat.exclude = sid in config.get("exclude", [])
+    try:
+        problem = roles(org, active, matches[0], chat)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        return "role_unknown"
+    inspected = clock()
+    work_ms = history(log, db, sid, epoch, inspected, chat)
+    latest = chat.latest
+    if not latest or latest != previous:
         return "changed"
     if a["agent"] == "claude":
         hold, api, _ = check_prefix(
-            latest, worktree, clock(), claude_dir, claude_json,
+            latest, worktree, inspected, claude_dir, claude_json,
             settings_history, scope, previous_proof,
         )
         if hold:
@@ -1205,6 +1227,13 @@ def send(
             return hold
         if api != previous_api:
             return "api_unknown"
+    if problem:
+        return problem
+    chat.age = age
+    chat.work = (now - work_ms) / MINUTE if work_ms is not None else None
+    choice = decide(chat, start, config.get("idle", 180), config.get("end", 59))
+    if controls(chat, choice, config)[1] != "wake":
+        return "role_changed"
     if isinstance(cli, Cli):
         cli.available()
     day = now // DAY_MS

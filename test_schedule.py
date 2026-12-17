@@ -90,13 +90,13 @@ class Budget(Fixture):
         self.assertEqual((cli.calls, cli.elapsed_ns), (13, 182_000_000_000))
 
     def test_send_preflight_and_wait_recovery(self):
-        pages = 253
+        pages = 251
 
         def run(argv, **kwargs):
             nonlocal pages
             args = tuple(argv[1:-3])
             if args[1] == "worker-list":
-                pages -= 1
+                pages = max(0, pages - 1)
                 return self.response(dict(workers=[], scope=dict(source="all"),
                                           nextCursor=str(pages) if pages else None))
             if args[1] == "send":
@@ -117,7 +117,7 @@ class Budget(Fixture):
             return self.response(self.cli(*args))
 
         self.run_cli.side_effect = run
-        for pages in (253, 252):
+        for pages in (251, 250):  # two more reads before the final agent list
             with self.assertRaises(k.BudgetExhausted):
                 k.tick(self.root, self.state, ENABLED, k.Cli(), lambda: NOW)
             if not self.rows("sends"):
@@ -494,7 +494,7 @@ class Daemon(Fixture):
         self.assertEqual(self.invoke(wait, "--config", str(self.config)), 0)
         events = self.events()
         self.assertEqual([e["exit_code"] for e in events[1::2]], [2, 2, 64, 2])
-        self.assertEqual([e["cli_calls"] for e in events[1::2]], [5, 4, 0, 4])
+        self.assertEqual([e["cli_calls"] for e in events[1::2]], [7, 4, 0, 4])
         self.assertEqual(sum(a[1] == "send" for a in self.calls), 1)
         self.assertEqual([r["hint"] for r in self.observations()], [None, True, True])
         self.assertNotIn("SECRET", str(events) + sys.stderr.getvalue())

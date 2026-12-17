@@ -830,6 +830,137 @@ class Tick(TickFixture):
 ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
 
 
+class Reservation(TickFixture):
+    def assert_hold(self, reason):
+        for row in (self.rows()[-1], self.observations()[-1]):
+            self.assertEqual((row["action"], row["reason"], row["result"]),
+                             ("none", reason, "observe"))
+        self.assertEqual(self.observations()[-1]["effective"], "none")
+        for table in ("attempts", "window_attempts", "cost_weeks", "sends"):
+            self.assertFalse(self.rows(table))
+
+    def test_bot_and_inventory_changes(self):
+        self.bots = [dict(name="sample", paused=False)]
+        for change, reason in [
+            ("paused", "role_changed"), ("closed", "role_changed"),
+            ("missing", "role_unknown"), ("truncated", "role_unknown"),
+            ("failure", "role_unknown"), ("agent_failure", "role_unknown"),
+            ("pulse", "role_changed"),
+        ]:
+            self.calls.clear()
+
+            def cli(*args):
+                repeat = args in self.calls
+                page = self.cli(*args)
+                if not repeat:
+                    return page
+                if args == ("bot", "list") and change == "paused":
+                    return dict(bots=[dict(name="sample", paused=True)])
+                if args[1] == "chats":
+                    if change == "closed":
+                        page["chats"][0]["closed"] = True
+                    if change == "missing":
+                        return dict(chats=[])
+                if args[1] == "worker-list":
+                    if change == "truncated":
+                        page["truncated"] = True
+                    if change == "failure":
+                        raise OSError
+                if args == ("agent", "list"):
+                    if change == "agent_failure":
+                        raise TimeoutError
+                    if change == "pulse":
+                        with self.org:
+                            self.org.execute("insert into runs values('r',?)", (SID,))
+                        path = self.root / ".workbench/coordinate/pulse.state.json"
+                        path.parent.mkdir(parents=True)
+                        path.write_text(json.dumps(dict(run_id="r", status="running", pid=os.getpid())))
+                return page
+
+            with self.subTest(change=change):
+                self.assertEqual(k.tick(self.root, self.state, dict(ENABLED, always=[SID]),
+                                        cli, lambda: NOW), 0)
+                self.assert_hold(reason)
+                row = self.observations()[-1]
+                self.assertEqual((row["role"], row["control"]), ("home", "always"))
+
+    def test_parent_rechecked_through_last_page(self):
+        with self.org:
+            self.org.execute("insert into runs values('r',?)", (SID,))
+            self.org.execute("insert into dispatch_contexts values('a','r','child','dispatched',1)")
+            self.org.execute("insert into dispatch_contexts values('b','outer',?,'failed',1)", (SID,))
+        worker = dict(dispatchId="a", runId="r", dispatchStatus="dispatched",
+                      projection=dict(liveness=dict(verdict="live"), outcome="in_progress"))
+        self.workers = [worker]
+        for verdict in ("missing", "exited", "live"):
+            self.calls.clear()
+
+            def cli(*args):
+                if args[1] == "send":
+                    self.calls.append(args)
+                    return {}
+                repeat = args in self.calls
+                page = self.cli(*args)
+                if args[1] == "worker-list":
+                    if repeat:
+                        page.update(nextCursor="more", workers=[])
+                    elif args[-1] == "more":
+                        page["workers"] = [] if verdict == "missing" else [
+                            dict(worker, projection=dict(liveness=dict(verdict=verdict),
+                                                         outcome="in_progress"))]
+                return page
+
+            code = k.tick(self.root, self.state, ENABLED, cli, lambda: NOW)
+            self.assertEqual([a[1] for a in self.calls[:7]],
+                             ["worker-list", "list", "list", "worker-list", "worker-list", "list", "list"])
+            if verdict == "live":
+                self.assertEqual(sum(c[1] == "send" for c in self.calls), 1)
+            else:
+                self.assertEqual(code, 0)
+                self.assert_hold("worker_unknown" if verdict == "missing" else "role_changed")
+
+    def test_finish_exceptions_and_final_idle_boundary(self):
+        for mode in ("idle", "home", "always"):
+            self.calls.clear()
+            self.state = self.root / mode
+            self.bots = [dict(name="sample", paused=False)] if mode == "home" else []
+            with self.org:
+                self.org.execute("delete from dispatch_contexts")
+
+            def cli(*args):
+                if args[1] == "send":
+                    self.calls.append(args)
+                    return {}
+                if args == ("agent", "list") and args in self.calls:
+                    if mode == "idle":
+                        self.now = NOW + 60000
+                    else:
+                        with self.org:
+                            self.org.execute("insert into dispatch_contexts values('d','r',?,'failed',1)",
+                                             (SID,))
+                return self.cli(*args)
+
+            self.now = NOW
+            config = dict(ENABLED, idle=56, always=[SID] if mode == "always" else [])
+            k.tick(self.root, self.state, config, cli, lambda: self.now)
+            if mode == "idle":
+                self.assert_hold("role_changed")
+            else:
+                self.assertEqual(sum(c[1] == "send" for c in self.calls), 1)
+
+    def test_completed_after_selection(self):
+        def cli(*args):
+            if args == ("agent", "list") and args in self.calls:
+                with self.org:
+                    self.org.execute("insert into dispatch_contexts values('d','r',?,'completed',1)",
+                                     (SID,))
+            return self.cli(*args)
+
+        self.assertEqual(k.tick(self.root, self.state, ENABLED, cli, lambda: NOW), 0)
+        self.assert_hold("role_changed")
+        self.assertEqual(self.observations()[-1]["role"], "chat")
+
+
 class DailyLimit(TickFixture):
     def setUp(self):
         super().setUp()

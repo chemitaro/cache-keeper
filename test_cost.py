@@ -415,6 +415,7 @@ class Patrol(fixture.TickFixture):
             self.assertFalse(self.rows(table))
 
     def test_week_changes_in_transaction(self):
+        self.calls.clear()
         monday = k.week_start(fixture.NOW) + k.WEEK
         self.agent["updatedAt"] = monday-55*M
         self.turn("boundary", self.agent["updatedAt"])
@@ -434,6 +435,8 @@ class Patrol(fixture.TickFixture):
                 return monday
             return monday-1
         k.tick(self.root, self.state, fixture.ENABLED, fake, clock)
+        self.assertEqual(checks.count(("agent", "list")), 3)
+        self.assertEqual(sum(c[1] == "worker-list" for c in self.calls), 3)
         self.assertEqual(self.rows("attempts")[0]["cost_ms"], monday)
         self.assertEqual(self.rows("cost_weeks")[0]["week"], monday)
 
