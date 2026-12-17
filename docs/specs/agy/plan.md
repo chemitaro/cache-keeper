@@ -2,7 +2,7 @@
 
 ## 基点と方式
 
-基点は D1 の先頭 `be4152db739a9c03e7dda43e40c29f3e3c71596f`。main への載せ替え時に統括がこの基点と下の diff 検査を更新する。方式は sdd。要件確定前に送信禁止と usage 欠測時の扱い、設計選択前に実機の型・列・種類別件数、計画前に完了間隔の成立と公式単価を確認した。既存記録の非変更調査で足り、試作や送信実験は不要。
+基点は D1 を含む main `40e0322912dc6561ca73e4aa836224dc583a1d53`（Phase A の基点 be4152d と同じ tree）。方式は sdd。要件確定前に送信禁止と usage 欠測時の扱い、設計選択前に実機の型・列・種類別件数、計画前に完了間隔の成立と公式単価を確認した。既存記録の非変更調査で足り、試作や送信実験は不要。
 
 ## 実装step
 
@@ -22,7 +22,7 @@ S1 から順に、仮 HOME、合成時刻・架空キー・合成 SQLite、偽 C
 ## 関門
 
 - 途中コードレビューなし。最終品質ゲートは基点から S3 完了候補までの全差分。要件・設計・計画を固定し、functional-correctness、requirements-closure に test-adequacy と security-baseline を加える。両審査で非送信、agy・アプリの非起動、本文非取得・非保存、未知行の扱い、寿命の判定限界、価格・費用の数え方と公式出典を確認する。
-- test_commands は `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check be4152db739a9c03e7dda43e40c29f3e3c71596f HEAD`。同一候補で両方の終了値0を要する。
+- test_commands は `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 40e0322912dc6561ca73e4aa836224dc583a1d53 HEAD`。同一候補で両方の終了値0を要する。
 - record_paths は `docs/specs/agy/report.md` のみ。最終合格まで `.workbench/review-records/agy/report.md` に蓄積し、仕様合格コミット、記録のパスと SHA-256 を引き継ぐ。最終合格後に記録だけコミットする。
 - second_opinion は none。merge は owner。
 
