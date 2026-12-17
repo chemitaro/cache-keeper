@@ -453,23 +453,31 @@ JSONL
 - `unknown` の週は金額と token 内訳が null です。`reasons` の incomplete は未決着・資料不足、invalid は不正値や帰属の重複、source は会話データベースの読取失敗です。従来のターン ID から UUID が得られない場合や、相乗り・保留中の入力を区別できない場合は、会話の世代、操作と完了ターン、対応する記録の形式と欠落をローカルで調べます。識別子や本文を報告に写しません。変わり得る不足には週末から24時間まで待ち、確定後の遅着では再計算しません。
 - 未集計や単発欠測では継続します。`cost_late` は初回の遅延検知時刻です。観測待ちもあり得るので未実行と決めつけず、登録・終了値・最古の open を確認します。超過または連続する2暦週の欠測で停止し、後の正常週でも自動解除しません。同額は手動判断です。調査と再開は README の「停止後の再開」に従います。
 
+## 手動測定に共通する DB の読取時点
+
+各測定は Orca の DB を `mode=ro` で開き、最初の読み取りで決まる同じ時点のデータを全組の照会に使います。WAL にだけある確定済みの追加・更新・削除も反映します。未確定の変更と後から確定した変更は含みません。JSONL と同じ時点の記録や測定終了時の最新状態は保証しません。
+
+測定は DB を更新せず、チェックポイントを強制しません。SQLite はロックや索引、読取位置の管理で `-shm` を更新し、権限に応じて `-shm` や `-wal` を作成する場合があります。副ファイルの有無から反映件数や鮮度は分かりません。
+
+ロック競合などで SQLite がエラーを返した場合も、部分結果を捨てて終了値1で止まります。標準出力は空で、標準エラーには Codex なら `measurement failed`、Antigravity なら `measure_agy: input unavailable` の1行だけが出ます。自動再試行はしません。副ファイルを操作せず、入力と読取権限を確認し、安定後に手動で全件を再測定します。
+
 ## Codex の手動測定
 
 リポジトリのルートで `python3 -B measure_codex.py` を引数なしで実行します。信頼できる自分の記録を使います。設定や巡回とは独立しており、`--state-dir` などの変更は引き継ぎません。既存の送信停止条件はそのままです。測定を終了するには再実行をやめます。
 
 ### 集計に入った範囲を確かめる
 
-成功時は終了値0で標準出力に集計 JSON が1件出ます。`assumptions` の `send=false` と `checkpoint_only=true` を確認し、まず `counts` を読みます。
+成功時は終了値0で標準出力に集計 JSON が1件出ます。`assumptions` の `send=false` と `checkpoint_only=false` を確認し、まず `counts` を読みます。
 
 1. `~/.local/state/cache-keeper/stage1.jsonl` の全期間から、全役割の Codex chat の会話と世代を重複なく数えます。`unknown_epoch` は世代不明の行数、`ambiguous_pairs` は他社と重なる組数、`targets` はこれらを除いた組数です。terminal は対象外です。
-2. `~/Library/Application Support/Orca/agent-session-domain.db` の表示対象の root message で照合します。`invalid_threads` は形式不正、`ambiguous_threads` は複数の組に属するスレッド数、`unmapped` は有効な一意の対応がない対象組数です。本文列は取得しません。`wal` が true なら副ファイルが存在します。読むのはチェックポイント済みの本体だけで、追加や削除が未反映の可能性があります。強制チェックポイントは行いません。
+2. `~/Library/Application Support/Orca/agent-session-domain.db` の表示対象の root message で照合します。`invalid_threads` は形式不正、`ambiguous_threads` は複数の組に属するスレッド数、`unmapped` は有効な一意の対応がない対象組数です。本文列は取得しません。`counts.wal` は接続直前の `-wal` の有無です。[共通の読取時点](#手動測定に共通する-db-の読取時点)で帰属を判定します。
 3. `~/.codex/sessions/YYYY/MM/DD/` の対応する rollout を使います。`missing_files` と `duplicate_files` は通常ファイルがないスレッド数と、複製や別名があるスレッド数です。`files` は採用ファイル数です。各ファイルを開いた時点まで読み、本文はデコードしません。追記だけを想定し、判断記録と利用通知の改行前の末尾は `unfinished` に数えます。
 4. `skipped_types` は採用した全ファイルで、行頭の種類を判別でき、既知の5種類（`event_msg`、`response_item`、`turn_context`、`session_meta`、`compacted`）に当たらなかった行数です。0でも表示します。これらの未知の行は前値と時刻を保って読み飛ばします。`missing` は行頭の種類を判別できない、または既知の必須部分に破損や計数・時刻の不正があり、前値を消した行数です。
 5. `repeated` は時計を進めなかった再通知数、`breaks` は同時刻・逆順や累計差不一致で基準を取り直した回数です。`pairs` は同一ファイルで隣接して時刻が増え、6計数の累計差が後の1回分と一致した組数です。記録されない要求や別経路の更新は分かりません。
 
 利用量は `event_msg` の `token_count` だけから取ります。`token_usage_record` は同じ利用と重なるため、二重計上を避けて補完にも使いません。例えば0秒と2秒の連続した利用通知の間に `token_usage_record` と `world_state` が各1行あれば、`skipped_types` は2、`missing` は0で、2秒の1組を採ります。間に種類の欠けた行もあれば、`missing` が1増え、この組は採りません。
 
-`insufficient` が `no_targets`、`no_files`、`no_pairs` なら、それぞれ対象、採用ファイル、有効な隣接組がありません。空の表を失効と解釈しません。引数誤りは終了値2、入力欠落、アクセス拒否、DB 本体の変化、判断記録の途中の不正 JSON などは終了値1で集計を返しません。
+`insufficient` が `no_targets`、`no_files`、`no_pairs` なら、それぞれ対象、採用ファイル、有効な隣接組がありません。空の表を失効と解釈しません。引数誤りは終了値2、入力欠落、アクセス拒否、DB の読取失敗、判断記録の途中の不正 JSON などは終了値1で集計を返しません。
 
 失敗時は既定の3か所の存在と読取権限を確認し、更新が落ち着いてから再実行します。途中破損が疑われる場合は原本を保持し、管理者が非公開の作業用コピーで改行済み行を検証します。本文や識別子を表示・共有せず、不正行の位置と件数だけを確認します。正常なバックアップがあれば別の仮 HOME に既定の配置を再現し、整合した静止時点の記録で再集計します。復旧不能なら測定を保留し、原本の行削除や台帳初期化で回避しません。
 
@@ -500,7 +508,7 @@ JSONL
 ### 観測範囲と偏り
 
 1. `~/.local/state/cache-keeper/stage1.jsonl` の全役割の Antigravity chat が対象です。terminal は含みません。開いた時点までの改行済み行を使い、未完の末尾を `unfinished`、kind や type 付きの拡張行を `unknown_stage`、対象のキー不正を `invalid_keys` に数えて飛ばします。同じ会話・世代で提供元が混在または欠落した組を `ambiguous` として除きます。`targets` は残った組数、`sessions` は異なる会話数です。
-2. `~/Library/Application Support/Orca/agent-session-domain.db` のチェックポイント済み本体だけを読みます。`wal` が true なら開始時か終了時に副ファイルがあり、追加・更新・削除が未反映の可能性があります。チェックポイントを強制しません。`turns` は可視の親 turn 数（順序判定前）、`unmatched` は該当 turn のない組数です。本文列と Antigravity 側の記録には触れません。
+2. `~/Library/Application Support/Orca/agent-session-domain.db` の非対象行と turn を[同じ時点](#手動測定に共通する-db-の読取時点)で数えます。`wal` は接続直前か切断直後に `-wal` があれば true です。接続中に SQLite が作成した副ファイルも検出し得ます。`turns` は可視の親 turn 数（順序判定前）、`unmatched` は該当 turn のない組数です。本文列と Antigravity 側の記録には触れません。
 3. 同じ組で ordinal 順に見ます。既知の非対象行 `known_items` と未知行 `unknown_items` は数えるだけで、前の完了時刻を保ちます。turn の ordinal が重複または非整数なら組全体を `invalid_order` として除きます。時刻欠測・不正は `invalid_time` に数え、次の有効時刻から再開します。同時刻・逆行は `non_increasing` に数え、その時刻を新基準にします。
 4. `pairs` は有効な隣接間隔の総数です。`bands` の各行は `minutes` 分以上、次の下端未満（末尾は上限なし）の `pairs` と異なる会話数 `sessions`、その下端以上の累計 `at_least` を示します。例えば5分、59分、24時間が各1組なら5分以上は3組、60分以上は1組です。0組は観測なしです。少数の会話への集中に注意し、53分以上59分未満や5分巡回との比較は頻度の確認に限ります。
 

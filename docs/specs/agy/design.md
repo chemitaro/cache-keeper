@@ -9,13 +9,13 @@
 - `~/.gemini/antigravity-cli/conversations/*.db` 65件に共通して gen_metadata は idx、data、size のみ。data は型を集計した1,985件すべて BLOB。steps にも metadata、step_payload 等はあるが、独立した API 時刻・入力・読取列はない。ファイル名の幹と Orca 会話 ID の直接一致は0件。`~/.gemini/antigravity/conversations/` は空。両ルートの conversation_summaries.db に更新・最終入力時刻はあるが API 別の計数列はない。
 - BLOB、要約、履歴、ログ、本文を含み得る JSON は開いて解析しない。内部に usage が存在しないとは断定しない。安全な項目の位置・意味と一意な帰属が確認できないため、実行時は Antigravity 側を一切開かない。時刻の近さやサイズからの対応付け、別 CLI の記録の転用も行わない。
 
-## A 入力と照合（R1、R2、R5）
+## A 入力と照合（R1、R2、R5、R7）
 
 `python3 -B measure_agy.py`。引数なし、標準ライブラリのみ。信頼できる自分の既定 HOME と正規の記録を前提にする。keeper・measure_codex を import しない。常駐・設定読込・ネットワーク・子プロセス・一時ファイル・DB 更新なし。
 
 1. 本文を含まない `~/.local/state/cache-keeper/stage1.jsonl` を開いた時のサイズまで読み、改行済み UTF-8 JSON オブジェクトを使う。末尾未完は1件として数えて無視。短縮、途中の JSON 破損は全体失敗。通常の判断行には種類タグがない。トップレベルに kind または type がある拡張行は未知として1行1件を数えて飛ばす。既存形式の追加フィールドは無視。
 2. keeper.tick が chat に限定して記録する provider=antigravity の非空文字列組 (session_id, epoch) を全期間で集合化する。役割・状態で絞らない。対象でキー不正は除外行数を返す。同じ組で提供元が異なるか欠けた判断もあればその組全体を除き、曖昧組数を返す。
-3. `~/Library/Application Support/Orca/agent-session-domain.db` を URI mode=ro&immutable=1、query_only、temp_store=MEMORY で読む。本体のチェックポイント済み履歴だけ。WAL の存在を開始・終了の論理和で表示し、新規・更新・削除が未反映になり得ると説明する。チェックポイントを起こさない。本体の device、inode、size、mtime_ns、ctime_ns を接続前と終了後で比較し変化時は全体失敗。両入力は通常ファイルに限る。
+3. `~/Library/Application Support/Orca/agent-session-domain.db` を [共通手順](../codex/design.md#orca-db-の共通手順) で読む。両入力の通常ファイル検査（DB は接続前に lstat）と `text_factory=bytes` を保つ。`measure` は全組の OTHER_ITEMS と TURNS を同じ読み取りトランザクションに収める。空集合でもその中で TURNS の LIMIT 0 により列を検査する。
 4. 各組に session_id、epoch を束縛し journal_items の root=1、hidden=0 のみを照会。kind='turn' の ordinal、turn_completed_at だけを取得し、他は kind の比較による件数集計だけ。上記9種類を既知の非対象、残り（NULL を含む）を未知とし別計数。種類名自体は返さない。非対象・未知は前値に一切作用しない。列の欠落は全体失敗。ID は出力しない。
 
 ## B 間隔と窓（R2、R3）
@@ -33,8 +33,8 @@
 - 起こしは 0.15K + 3(L−K+32) + 15×32。K=10000 なら2076、5000 なら16326、0 なら30576。
 - 次回の共通部分の再読は30000、全量読取は1500、差は28500。残りの入出力は同じ前提。自然に全量読める場合や次回なしでは追加節約0。複数要求や読み直しを実際に防げた量は不明。間隔にこの額を掛けない。
 
-## D 出力と運用（R1〜R6）
+## D 出力と運用（R1〜R7）
 
-- 成功は終了0、標準出力に JSON 1個、標準エラーなし。A、B の除外・無視件数、対象組数（曖昧除外後）、対象会話数、turn 数（順序判定前）、総 pairs、帯別集計、WAL 有無と固定値 clock=turn_completed_at、usage_status=unavailable、send_enabled=false に限る。api_gap、input_tokens、cached_tokens、lifetime、wake_cost、reread_cost、savings、benefit、recommended_window は常に null。空入力でも DB の存在・構造を検査する。
+- 成功は終了0、標準出力に JSON 1個、標準エラーなし。A、B の除外・無視件数、対象組数（曖昧除外後）、対象会話数、turn 数（順序判定前）、総 pairs、帯別集計、`wal`（接続直前か閉じた直後に -wal があれば true）と固定値 clock=turn_completed_at、usage_status=unavailable、send_enabled=false に限る。api_gap、input_tokens、cached_tokens、lifetime、wake_cost、reread_cost、savings、benefit、recommended_window は常に null。空入力でも DB の存在・構造を検査する。
 - 引数ありは終了2、入力・読取・検証失敗は1。いずれも stdout 空、stderr は固定の使い方または入力失敗文だけ。原文・例外・パスを出さず、復旧は入力状態を確認し安定後に手動再実行する。破損時は結果を使わず管理者に戻す。停止は再実行をやめるだけ。
 - 既存の verified は antigravity を拒否し、送信条件にも Claude 限定がある。判断の wake は配送を意味しない。手動集計から既存の照会・送信・圧縮を呼ばず、既存経路は合成試験で比較する。

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import measure_codex as measure
 import keeper
+from measurement_checks import checked_reader, check_failures
 from test_keeper import EPOCH, NOW, SID, TickFixture
 
 
@@ -72,18 +73,7 @@ class Inputs(unittest.TestCase):
         self.link(9, epoch="0", kind="turn")
         for i in range(5, 10):
             self.rollout(i)
-        connect = sqlite3.connect
-
-        def guarded(*args, **kwargs):
-            db = connect(*args, **kwargs)
-            allowed = {"session_id", "epoch", "codex_thread_id", "kind", "root", "hidden"}
-            db.set_authorizer(lambda op, table, column, *_:
-                              sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_READ
-                              and column not in allowed else sqlite3.SQLITE_OK)
-            return db
-
-        with patch.object(sqlite3, "connect", guarded):
-            files, counts = measure.select_inputs(self.home)
+        files, counts = measure.select_inputs(self.home)
         self.assertEqual({p.name[-42:-6] for p in files}, {thread(i) for i in range(5)})
         self.assertEqual(set(files.values()), {"alpha"})
         self.assertEqual(counts["targets"], 5)
@@ -116,28 +106,44 @@ class Inputs(unittest.TestCase):
                                 missing_files=2, duplicate_files=2, files=1).items():
             self.assertEqual(counts[name], value)
 
-    def test_checkpoint_only(self):
+    def test_wal_ownership(self):
         self.record()
         self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA wal_autocheckpoint=0")
         self.link(1)
-        self.rollout(1)
-        def sidecars():
-            return {p.name: (p.stat().st_mtime_ns, p.read_bytes())
-                    for p in self.db.parent.iterdir()}
-
-        before = sidecars()
-        files, counts = measure.select_inputs(self.home)
-        self.assertEqual(sidecars(), before)
-        self.assertFalse(files)
+        path = self.rollout(1)
+        allowed = {"session_id", "epoch", "codex_thread_id", "kind", "root", "hidden"}
+        with checked_reader(self, allowed, 1):
+            files, counts = measure.select_inputs(self.home)
+        self.assertEqual(files, {path: "alpha"})
         self.assertTrue(counts["wal"])
+        with self.conn:
+            self.conn.execute("UPDATE journal_items SET hidden=1")
+            self.assertIn(path, measure.select_inputs(self.home)[0])
+        self.assertFalse(measure.select_inputs(self.home)[0])
+        with self.conn:
+            self.conn.execute("UPDATE journal_items SET hidden=0")
+        self.assertIn(path, measure.select_inputs(self.home)[0])
+        with self.conn:
+            self.conn.execute("DELETE FROM journal_items")
+        self.assertFalse(measure.select_inputs(self.home)[0])
+
+    def test_db_failures(self):
+        self.record()
+        self.link(1)
+        check_failures(self, measure.main, "measurement failed")
+
+    def test_mtime_change_is_harmless(self):
         connect = sqlite3.connect
 
         def changed(*args, **kwargs):
             os.utime(self.db, (1, 1))
             return connect(*args, **kwargs)
 
-        with patch.object(sqlite3, "connect", changed), self.assertRaises(OSError):
-            measure.select_inputs(self.home)
+        with patch.object(sqlite3, "connect", changed):
+            result = measure.report(self.home)
+        self.assertFalse(result["counts"]["wal"])
+        self.assertIs(result["assumptions"]["checkpoint_only"], False)
 
     def command(self, *args):
         return subprocess.run([sys.executable, "-B", "measure_codex.py", *args],

@@ -81,13 +81,6 @@ def gaps(rows, counts):
         previous = time
 
 
-def fingerprint(db):
-    info = db.lstat()
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
 def has_wal(db):
     try:
         db.with_name(db.name + "-wal").stat()
@@ -105,13 +98,15 @@ def measure(home):
     keys = targets(home / ".local/state/cache-keeper/stage1.jsonl", counts)
     counts.update(targets=len(keys), sessions=len({sid for sid, _ in keys}))
     db = home / "Library/Application Support/Orca/agent-session-domain.db"
-    before = fingerprint(db)
+    if not stat.S_ISREG(db.lstat().st_mode):
+        raise ValueError
     counts["wal"] = has_wal(db)
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         # Only numeric values are usable. Even malformed TEXT counts as invalid.
         conn.text_factory = bytes
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("BEGIN")
         if not keys:
             conn.execute(TURNS + " LIMIT 0", (None, None))
         for key in keys:
@@ -126,9 +121,8 @@ def measure(home):
                 index = bisect_right(EDGES, gap) - 1
                 bands[index]["pairs"] += 1
                 sessions[index].add(key[0])
+        conn.execute("ROLLBACK")
     counts["wal"] |= has_wal(db)
-    if fingerprint(db) != before:
-        raise OSError
     for band, ids in reversed(list(zip(bands, sessions))):
         counts["pairs"] += band["pairs"]
         band.update(sessions=len(ids), at_least=counts["pairs"])

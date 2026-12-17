@@ -1,14 +1,14 @@
 # Codex の手動集計の設計
 
-## D1 入力の限定（R1、R5）
+## D1 入力の限定（R1、R5、R8）
 
-`python3 -B measure_codex.py` を追加する。標準ライブラリだけで完結し、引数なし、設定読込・keeper の import・CLI 呼出し・ネットワーク・書込み・一時ファイルなし。巡回への組込みは走査負荷と副作用を避けるため採らない。既定のローカル環境で信頼できる自分の記録に限る。テストでは HOME を差し替える。
+`python3 -B measure_codex.py` を追加する。標準ライブラリだけで完結し、引数なし、設定読込・keeper の import・CLI 呼出し・ネットワーク・アプリによるファイル書込みなし。巡回への組込みは走査負荷と副作用を避けるため採らない。既定のローカル環境で信頼できる自分の記録に限る。テストでは HOME を差し替える。
 
 2026-12-18 に次の対応を実機で読み取り専用で確認した。巡回の更新時刻や SQLite の decisions だけでは API 間隔も読取量も分からない。
 
 1. `~/.local/state/cache-keeper/stage1.jsonl` の改行済み行から provider が codex の非空文字列組 (session_id, epoch) を集合にする。keeper.tick は kind=chat のみ記録する。全期間、役割・状態で絞らない。epoch 不明は行数を計上して除外。別 provider と同じ組は曖昧として除く。
-2. `~/Library/Application Support/Orca/agent-session-domain.db` の journal_items の kind='message', root=1, hidden=0 で非 null の codex_thread_id、session_id、epoch だけを一つの SELECT で取得する。turn 行では対応が取れなかった。本文列は選択しない。SQLite URI の mode=ro、query_only、temp_store=MEMORY。副ファイルへの書込みも避けるため次の制約を置く。
-3. SQLite は `mode=ro&immutable=1` で本体のチェックポイント済み範囲だけを読む。WAL は読まない。開始・終了時に本体のデバイス、inode、サイズ、mtime_ns、ctime_ns を比較し変化時は結果を破棄。WAL があればその旨を返す。最新分や削除が未反映の可能性を明示し、静止したチェックポイント時点の履歴として扱う。チェックポイント操作はしない。
+2. `~/Library/Application Support/Orca/agent-session-domain.db` の journal_items の kind='message', root=1, hidden=0 で非 null の codex_thread_id、session_id、epoch だけを一つの SELECT で取得する。turn 行では対応が取れなかった。本文列は選択しない。
+3. `ownership` は下記の共通手順で SELECT を最後まで読み、接続を閉じてからファイル探索に進む。
 4. 全取得組に対して一意な帰属を持つ thread だけを1の集合と突き合わせる。1組に複数 thread があれば別系列。thread は正規の小文字 UUID 形式に限定し、`~/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<thread>.jsonl` の末尾と完全一致した唯一の通常ファイルを使う。日付で会話を分割しない。ID は照合用にメモリ内だけで使う。本文、session_meta、モデル情報は照合にも使わない。設定済みのホーム配下の基点は実体に解決し、sessions 以下の探索ではリンクをたどらず、通常ファイル確認と no-follow で開く。重複・別名のあるもの（複数ハードリンクを含む）は捨てる。
 
 ## D2 時刻と計数の投影（R2、R5、R7）
@@ -54,10 +54,20 @@
 - 次回の共通部分を最大 N と仮定し、後の I の価格行で、完全失効時の再読 NX、全ヒット NH、差額 N(X−H) を示す。残りは両ケース同じとする。既に読めた量を差し引いた追加節約の参考値は (N−min(N,C))(X−H)。共通部分から先に読めたと仮定する。自然に読める場合も利用が来ない場合も起こし費用はかかる。これらを週次の防げた額として扱わない。
 - 合成例 L=I=2000、C=1500、W=400、X=A なら自然入力54000、K=1500、起こし72000、失敗216000、再読200000、全ヒット8000、差192000、追加48000。X=B なら起こし125200、差392000。
 
-## D5 出力と隔離（R1〜R7）
+## D5 出力と隔離（R1〜R8）
 
-成功は stdout に JSON 1件、終了0。D3・D4 の表と前提（価格モデル・単位、追加量、保持別、送信無効、チェックポイント限定、WAL の有無）、入力の対象組数、対応なし組数、曖昧な組・thread 数、不正 thread 数、欠落・重複ファイルの thread 数、採用ファイル数、D1〜2 の欠測・末尾・再通知・切断の件数、採用ペア総数を区別する。`report` は `counts.skipped_types` を0で初期化し、既存の不足理由の判定には使わない。個別行を出さない。対象なしや有効ペアなしでは空の表と不足理由を返す。集計対象と欠測のある範囲を手引きに明示する。
+成功は stdout に JSON 1件、終了0。D3・D4 の表と前提（価格モデル・単位、追加量、保持別、送信無効、`assumptions.checkpoint_only=false`、`counts.wal` は接続直前の -wal の有無）、入力の対象組数、対応なし組数、曖昧な組・thread 数、不正 thread 数、欠落・重複ファイルの thread 数、採用ファイル数、D1〜2 の欠測・末尾・再通知・切断の件数、採用ペア総数を区別する。`report` は `counts.skipped_types` を0で初期化し、既存の不足理由の判定には使わない。個別行を出さない。対象なしや有効ペアなしでは空の表と不足理由を返す。集計対象と欠測のある範囲を手引きに明示する。
 
 stage1 の改行済み不正 JSON・対象の session_id 不正、入力元欠落、権限・DB・走査エラー、予期しない例外は結果なし、終了1、stderr に固定の失敗区分のみ。余分な引数は終了2、固定の使い方のみ。例外詳細、本文、ID、パス、個別時刻、CLI 引数を出さない。再実行は全件再集計、停止は実行をやめるだけ。
 
 既存の keeper.py には変更を加えない。tick の送信条件は agent が claude であることを要求し、send で最新一覧の agent 一致を再確認する。verified に codex があっても観測に留まる。判断上の wake と配送を混同しない。集計経路からは未確定照会も起動しない。
+
+## Orca DB の共通手順
+
+2026-12-18 の設計判断。Codex の R1・R5・R8 と Antigravity の R1・R2・R5・R7 に適用する。両コマンドは独立のまま次の手順を守る。
+
+1. 既存のパス検査を保ち、絶対パスを as_uri() で符号化する。`keeper.py` の `readonly` と同じく `?mode=ro` だけを付け、sqlite3.connect に uri=True を渡す。変化する DB に対してロックと変更検知を省く [immutable](https://sqlite.org/uri.html#the_immutable_query_parameter) は使わない。
+2. 同じ接続で `PRAGMA query_only=ON`、`PRAGMA temp_store=MEMORY`、明示的な `BEGIN` の順に実行する。最初の DB 読取で決まる[スナップショット](https://sqlite.org/isolation.html)を全 SELECT の消費完了まで保つ。WAL 内の確定済みの追加・更新・削除を含む。最後に ROLLBACK で読み取りを終え、例外時も必ず接続を閉じる。JSONL との同時点性や実行終了時の最新性は保証しない。
+3. 本体の fingerprint 比較は廃止する。WAL の更新を検出できず、正常なチェックポイントによる本体変化でも失敗するため。data_version の変化も他接続の確定を示し得るだけで、読取中の混在判定には使わない。正規のローカル DB を前提とし、稼働中のファイル差し替えは対象外。
+4. DB 更新、モード変更、強制チェックポイント、副ファイルの直接操作（存在確認を除く）は禁止。巡回同様、[SQLite の WAL 管理](https://sqlite.org/wal.html#read_only_databases)で -shm のロック・索引・読取位置の更新や、権限に応じた -shm・-wal の作成があり得る。副ファイルの完全不変は保証しない。出力の wal はファイルの存在だけを表し、読み込んだ件数や鮮度を示さない。
+5. 接続・設定・読取・終了や存在確認の失敗（-wal の不在は正常）は部分結果を捨てる。ロック競合や DatabaseError も SQLite 標準の待機後に例外が返れば同じ扱い。破損と一時障害を一律に再試行せず、権限変更や別モードへの切替もしない。stdout は空、終了1、stderr は Codex が `measurement failed`、Antigravity が `measure_agy: input unavailable` の1行のみ。安定後に手動で全件を再測定する。
