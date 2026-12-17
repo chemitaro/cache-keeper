@@ -839,6 +839,109 @@ class Reservation(TickFixture):
         for table in ("attempts", "window_attempts", "cost_weeks", "sends"):
             self.assertFalse(self.rows(table))
 
+    def message(self, payload, seq=1, sid=SID, epoch=EPOCH):
+        with self.db:
+            self.db.execute("""insert into journal_items values
+                (?,?,'input','message','user',0,1,null,?,?)""",
+                (sid, epoch, payload, seq))
+
+    def test_input_unknown_overrides_recent(self):
+        body = dict(typedBy=dict(by="device"))
+        self.message(json.dumps(dict(body=body, observedAt=NOW)), 999)
+        for payload in [
+            "{", "null", "[]", '{"body":false}', json.dumps(dict(body=body)),
+            *[json.dumps(dict(body=dict(typedBy=t))) for t in
+              (True, {}, "host", dict(by=None), dict(by=1), dict(by=""))],
+            *[json.dumps(dict(body=body, observedAt=t)) for t in
+              (True, False, None, -1, 0, "10", [], {}, NOW+1)],
+            '{"body":{"typedBy":{"by":"host"}},"observedAt":1e999}',
+        ]:
+            with self.subTest(payload=payload):
+                with self.db:
+                    self.db.execute("delete from journal_items where sequence=1")
+                self.message(payload)
+                self.assertEqual(self.tick(**ENABLED), 0)
+                self.assert_hold("input_unknown")
+
+    def test_input_invalid_linked_message(self):
+        self.message("{")
+        with self.db:
+            self.db.execute("update journal_items set item_id='initial' where kind='message'")
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assert_hold("input_unknown")
+
+    def test_input_scope_order_and_automatic_messages(self):
+        recent = json.dumps(dict(body=dict(typedBy=dict(by="host")), observedAt=NOW))
+        self.message(recent, sid="different")
+        self.message(recent, epoch="different")
+        for seq, body in enumerate(({}, dict(typedBy=None), dict(typedBy=dict(by="agent")))):
+            self.message(json.dumps(dict(body=body)), seq)
+        self.message(json.dumps(dict(body=dict(typedBy=dict(by="device")),
+                                     observedAt=NOW-60001)), 1000)
+        self.message(recent, -1)
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assert_hold("recent_input")
+        with self.db:
+            self.db.execute("delete from journal_items where sequence=-1")
+
+        def cli(*args):
+            if args[1] == "send":
+                self.calls.append(args)
+                return {}
+            return self.cli(*args)
+
+        k.tick(self.root, self.state, ENABLED, cli, lambda: NOW)
+        self.assertEqual(sum(c[1] == "send" for c in self.calls), 1)
+
+    def test_input_clock_and_read_failure_at_reservation(self):
+        for mode in ("reverse", "late", "failure"):
+            times = iter([NOW] * 5)  # tick, selection, prefix, send_ms, week
+
+            def clock():
+                if next(times, None) is not None:
+                    return NOW
+                if mode == "failure":
+                    with self.db:
+                        self.db.execute("drop table journal_items")
+                if mode == "late":
+                    self.message(json.dumps(dict(body=dict(typedBy=dict(by="device")),
+                                                 observedAt=NOW+1)))
+                return NOW-1 if mode == "reverse" else NOW+1
+
+            self.assertEqual(k.tick(self.root, self.state, ENABLED, self.cli, clock), 0)
+            self.assert_hold("recent_input" if mode == "late" else "input_unknown")
+
+    def test_input_boundaries(self):
+        for by in ("host", "device"):
+            for age in (0, 59999, 60000, 60001):
+                self.state = self.root / (by + str(age))
+                self.calls.clear()
+                with self.db:
+                    self.db.execute("delete from journal_items where kind='message'")
+
+                def cli(*args):
+                    if args == ("agent", "list") and args in self.calls:
+                        self.message(json.dumps(dict(body=dict(typedBy=dict(by=by), secret="SECRET"),
+                                                     observedAt=NOW-age)))
+                    if args[1] == "send":
+                        self.calls.append(args)
+                        return {}
+                    return self.cli(*args)
+
+                code = k.tick(self.root, self.state, dict(ENABLED, always=[SID]), cli, lambda: NOW)
+                sends = [c for c in self.calls if c[1] == "send"]
+                if age <= 60000:
+                    self.assertEqual(code, 0)
+                    self.assert_hold("recent_input")
+                    self.assertFalse(sends)
+                    row = self.observations()[-1]
+                    self.assertEqual((row["control"], row["send_ms"]), ("always", NOW))
+                    for private in ("SECRET", "observedAt", "typedBy", by):
+                        self.assertNotIn(private, json.dumps(row))
+                else:
+                    self.assertEqual(len(sends), 1)
+                    self.assertNotIn("--now", sends[0])
+
     def test_bot_and_inventory_changes(self):
         self.bots = [dict(name="sample", paused=False)]
         for change, reason in [

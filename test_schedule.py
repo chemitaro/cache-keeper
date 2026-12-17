@@ -265,6 +265,36 @@ class Batch(Fixture):
         self.assertEqual(len(sent), 10)
         self.assertEqual([r["result"] for r in self.observations()], ["unknown"] * 10 + ["limit"])
 
+    def test_holds_leave_ten_slots_for_later_candidates(self):
+        for i in range(12):
+            sid = str(i)
+            self.agents.append(dict(self.agent, orcaSessionId=sid))
+            self.db.execute("insert into journal_chat_state values (?,?)", (sid, EPOCH))
+            self.db.execute("""insert into journal_items select ?,epoch,item_id,kind,
+                message_role,root,hidden,turn_completed_at,payload_json,sequence
+                from journal_items where session_id=?""", (sid, SID))
+        for sid, payload in [(SID, "{"), ("0", json.dumps(
+                dict(body=dict(typedBy=dict(by="host")), observedAt=NOW)))]:
+            self.db.execute("""insert into journal_items values
+                (?,?,'input','message','user',1,0,null,?,1)""", (sid, EPOCH, payload))
+        self.db.commit()
+
+        def submit(*args):
+            if args[1] == "send":
+                self.calls.append(args)
+                raise TimeoutError
+            if args[1] == "worker-list" and sum(c[1] == "worker-list" for c in self.calls) == 3:
+                self.calls.append(args)
+                raise OSError
+            return self.cli(*args)
+
+        self.assertEqual(self.periodic(ENABLED, submit), 2)
+        self.assertEqual([r["reason"] for r in self.rows()[:3]],
+                         ["input_unknown", "recent_input", "role_unknown"])
+        self.assertEqual([r["session_id"] for r in self.rows("attempts")], list(map(str, range(2, 12))))
+        self.assertEqual(self.rows("cost_weeks")[0]["reservations"], 10)
+        self.assertEqual(sum(c[1] == "send" for c in self.calls), 10)
+
     def test_partial_batch_on_budget_and_no_transaction_during_read(self):
         self.agents.append(dict(self.agent, orcaSessionId="second"))
 

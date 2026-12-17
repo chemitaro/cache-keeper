@@ -128,7 +128,8 @@ def turns(db, sid, epoch):
     return db.execute(
         """
         SELECT t.item_id, t.turn_completed_at,
-               json_extract(u.payload_json,'$.body.command.name')='compact'
+               CASE WHEN json_valid(u.payload_json)
+                    THEN json_extract(u.payload_json,'$.body.command.name')='compact' END
         FROM journal_items t LEFT JOIN journal_items u
           ON u.session_id=t.session_id AND u.epoch=t.epoch
           AND u.item_id=json_extract(t.payload_json,'$.body.userItemId')
@@ -892,7 +893,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                     if result in ("prefix_changed", "prefix_unknown", "api_unknown",
                                   "api_expired", "daily_limit", "cost_over",
                                   "cost_unknown_streak", "cost_clock", "role_changed",
-                                  "role_unknown", "worker_unknown", "dispatch_unknown"):
+                                  "role_unknown", "worker_unknown", "dispatch_unknown",
+                                  "recent_input", "input_unknown"):
                         choice = Decision("none", result)
                         effective = "none"
                         result = "observe"
@@ -1137,6 +1139,42 @@ def week_start(ms):
     return ms - (ms - 4 * DAY_MS) % WEEK
 
 
+def input_hold(db, sid, epoch, now, send_ms):
+    if now < send_ms:
+        return "input_unknown"
+    # Return only a classification and numeric timestamps, never message contents.
+    query = """
+        SELECT CASE
+            WHEN NOT json_valid(payload_json) THEN 'unknown'
+            WHEN json_type(payload_json) IS NOT 'object'
+              OR coalesce(json_type(payload_json, '$.body'), 'object') != 'object' THEN 'unknown'
+            WHEN coalesce(json_type(payload_json, '$.body.typedBy'), 'null') = 'null' THEN 'auto'
+            WHEN json_type(payload_json, '$.body.typedBy.by') IS NOT 'text'
+              OR trim(json_extract(payload_json, '$.body.typedBy.by')) = '' THEN 'unknown'
+            WHEN json_extract(payload_json, '$.body.typedBy.by') IN ('host','device') THEN 'human'
+            ELSE 'other' END,
+            CASE WHEN json_valid(payload_json) THEN
+                CASE WHEN json_type(payload_json, '$.observedAt') IN ('integer','real')
+                     THEN json_extract(payload_json, '$.observedAt') END
+            END
+        FROM journal_items WHERE session_id=? AND epoch=?
+          AND kind='message' AND message_role='user'"""
+    hold = None
+    try:
+        with closing(db.execute(query, (sid, epoch))) as rows:
+            for source, observed in rows:
+                if source == "unknown":
+                    return "input_unknown"
+                if source == "human":
+                    if observed is None or not math.isfinite(observed) or not 0 < observed <= now:
+                        return "input_unknown"
+                    if now - observed <= MINUTE:
+                        hold = "recent_input"
+    except sqlite3.Error:
+        return "input_unknown"
+    return hold
+
+
 def send(
     log,
     db,
@@ -1256,6 +1294,9 @@ def send(
         ).fetchone()[0]
         if used >= DAILY_LIMIT:
             return "daily_limit"
+        hold = input_hold(db, sid, epoch, clock(), now)
+        if hold:
+            return hold
         log.execute(
             """insert into attempts(session_id,epoch,updated_ms,result,quota_day,cost_ms,cost_anchor)
                values(?,?,?,'unknown',?,?,?)""", (*key, day, now, latest[0]),

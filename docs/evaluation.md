@@ -44,11 +44,13 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 最初の `tick_ms` から7日間を切り出して数えます。窓の値は設定の `start`・`end`（既定 53・59）に合わせます。
 
 - **窓の見逃し**：更新の時計による従来の集計で、旧版と比べるために残します。分母は、同じ `session_id`・`epoch`・`updated_ms` で窓の前（`b < start`）と上端以降（`b >= end`）の両方が見えた休みです。途中で更新された休みや、観測の始めか終わりで切れた休みは除きます。分子は、そのうち窓内を1度も見なかった休みです。分母が0なら評価できません。
-- **実効窓の見逃し**：新版が実際に使った時計による集計です。`window_clock` のある done の行（`bot_inactive` を除く）を、`provider`・`session_id`・`epoch`・`window_clock`・`window_ms` の組ごとにまとめ、`at_ms − window_ms` が設定の窓の前・中・後のどれかを求めます。分母は前と上端以降の両方が見えた組、分子はそのうち窓内を1度も見なかった組です。更新だけが進んでも Claude の組は分かれないので、従来の集計では除かれる、更新をまたいだ見逃しも数えます。窓内の行が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired`・`daily_limit` の保留だけだった組は見逃しに数えず、「窓内の保留だけ」として別に数えます。
+- **実効窓の見逃し**：新版が実際に使った時計による集計です。`window_clock` のある done の行（`bot_inactive` を除く）を、`provider`・`session_id`・`epoch`・`window_clock`・`window_ms` の組ごとにまとめ、`at_ms − window_ms` が設定の窓の前・中・後のどれかを求めます。分母は前と上端以降の両方が見えた組、分子はそのうち窓内を1度も見なかった組です。更新だけが進んでも Claude の組は分かれないので、従来の集計では除かれる、更新をまたいだ見逃しも数えます。窓内の行が下記の役割・本人入力、先頭・呼び出し、日次上限の保留だけだった組は見逃しに数えず、「窓内の保留だけ」として別に数えます。
   - `window_clock` のない旧版の行は「旧行」、世代・`b`・`window_ms` が欠けた行や、`window_ms` が判断の時刻より後の行は「欠測・不正」として別に数え、補いません。旧行だけ、または分母が0なら評価不能です。
   - 設定の `start`・`end` が一定で、収集が途中で欠けていない区間で比べます。版の切替や設定の変更をまたぐ区間、記録が欠けた区間（「旧版との比較」の欠落）は改善の根拠に使いません。
 - **手掛かりの見落とし・誤検出**：`compacted` と `hint` が両方とも既知の行だけを使います。見落としは「印ありで手掛かりなし」、分母は印あり。誤検出は「手掛かりありで印なし」、分母は手掛かりあり。
-- **抑止と上書き**：`control` がある行で、`wake` → `none` は抑止、`wake` 以外 → `wake` は上書きです。`reason` が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired`・`daily_limit` の行は `action` も `none` になるので、制御の抑止・上書きに数えず、理由ごとに別に数えます。
+- **抑止と上書き**：`control` がある行で、`wake` → `none` は抑止、`wake` 以外 → `wake` は上書きです。`reason` が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired`・`daily_limit` または下記の役割・本人入力の保留の行は `action` も `none` になるので、制御の抑止・上書きに数えず、理由ごとに別に数えます。
+- **役割と本人入力による保留**：初回と予約前に、委任不明は `dispatch_unknown`、直属の配下の状態不明は `worker_unknown` です。送信候補だけ一覧を取り直し、取得失敗や所属消失は `role_unknown`、停止や役割の変化で送れなくなれば `role_changed` です。追加読取も256回・180秒の巡回予算に含み、超過時は終了値1で打ち切ります。重複・日次上限の確認後、同世代の host/device 入力が予約直前の0〜60,000 ms 前なら `recent_input`、時刻や由来が判別不能、未来、時計逆行、読取失敗なら `input_unknown` が優先です。`typedBy` なし・null と、本人以外を示す空でない文字列の `by` は除きます。
+- **数え方**：この6理由は初回の `role` と `control` を残し、`action` と `effective` が `none`、`result` が `observe` です。`send_ms` と `send_c` は算出後だけ付きます。週次の理由別件数と両集計の「窓内の保留だけ」に含め、送信や予約には数えません。保留だけなら終了値0です。
 - **日次上限による保留**：`daily_limit` は同じ会話の当日の予約が24件以上で止めた行です。`send_ms` と `send_c` が付き、`effective` は `none`、`result` は `observe` です。週次集計では理由別に独立して数えます。両集計とも、窓内が `daily_limit` だけの組も「窓内の保留だけ」に含め、見逃しに含めません。予約数は配送件数や token 費用を示しません。
 - **先頭の変更と呼び出しによる保留**：`reason` が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の行の数です。`api_unknown` が続けば、記録の形の変化や、従来の形の会話で更新の時計が窓の外にあることを疑います。会話ごとに続く期間と、`prefix_unknown` の割合も確かめます。`prefix_unknown` が多ければ参照先（`--claude-dir`、`--claude-json`）や記録の形の変化を疑います。`prefix_changed` は設定の無関係な編集でも起き（過剰な抑止）、描き直しの記録だけで基準が進むと設定の変更を見逃します。抽出した会話の内訳を README の「保留が続くとき」の手順で確かめ、説明できない抑止は別に数えます。
 - **完了時計だけ窓内**：`c` は窓内だが `b` は窓の前という行の数です。新版の Claude ではこの行も窓内として判断します。
@@ -62,7 +64,9 @@ python3 -IB - "${1:-$HOME/.local/state/cache-keeper/stage1.jsonl}" <<'PY'
 import collections, json, os, sys
 start_min = float(os.environ.get("START", 53))
 end_min = float(os.environ.get("END", 59))
-HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit")
+HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit",
+         "worker_unknown", "dispatch_unknown", "role_unknown", "role_changed",
+         "recent_input", "input_unknown")
 spells = collections.defaultdict(set)
 windows = collections.defaultdict(set)
 counts = collections.Counter()
@@ -230,7 +234,9 @@ for r in decisions:
         continue
     age = (r["at_ms"] - w) / 60000
     key = r.get("provider"), r.get("session_id"), r["epoch"], r["window_clock"], w
-    held = r.get("reason") in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit")
+    held = r.get("reason") in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit",
+         "worker_unknown", "dispatch_unknown", "role_unknown", "role_changed",
+         "recent_input", "input_unknown")
     windows[key].add("pre" if age < start_min else "post" if age >= end_min
                      else "held" if held else "in")
 order = sorted(ticks)
@@ -369,7 +375,7 @@ JSONL
 
 送信日ごとに `session_id`・`epoch`・`updated_ms` で `attempts` と `decisions`（と `stage1.jsonl`）を突き合わせ、操作 ID から Orca の `journal_submission_attempts.message_id` を介して `sends` の入力 ID と送信時刻を引きます。再観測を送信件数に加えません。未確定は別に数えます。
 
-次のどれかに当たれば送信を止めます。
+入力途中の下書きや待ち行列は検出を保証できません。`--now` を付けない通常送信でも最終確認後の入力や役割変更は起き得ます。次の条件を事後にも確認し、該当すれば `send` を `false` にして台帳を残し、未確定の照会を続けます。
 
 1件でも止めるもの：
 
