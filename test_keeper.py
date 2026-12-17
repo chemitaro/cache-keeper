@@ -266,8 +266,6 @@ class Tick(TickFixture):
         self.assertIsNone(self.observations()[-1]["control"])
 
     def test_live_dispatch_and_coord_pulse(self):
-        self.db.execute("delete from journal_items")
-        self.db.commit()
         self.org.execute("insert into runs values('run',?)", (SID,))
         self.org.execute(
             "insert into dispatch_contexts values('d','run','worker','dispatched',1)"
@@ -352,6 +350,10 @@ class Tick(TickFixture):
         self.org.commit()
         self.db.execute("delete from journal_items")
         self.turn("manual", NOW - 181 * 60000, human=True)
+        self.turn("wake", UPDATED)
+        with sqlite3.connect(self.state / "keeper.sqlite3") as log:
+            log.execute("insert into attempts values(?,?,?,'sent',null,null,null,'turn:wake')",
+                        (SID, EPOCH, 1))
         self.tick()
         self.assertEqual(self.rows()[-1]["action"], "sleep")
         self.assertEqual(self.rows()[-1]["compact_allowed"], 0)
@@ -425,11 +427,11 @@ class Tick(TickFixture):
             self.tick(**opts)
             self.assertEqual(self.observations()[-1]["safety"], "unsafe_c")
             self.assertEqual(self.rows("attempts"), [])
-        self.turn("fresh", NOW - 59 * 60000)
+        self.turn("fresh", NOW - 58 * 60000)
 
         def slow(*args):
             if args == ("agent", "list") and args in self.calls:
-                self.now += 60000
+                self.now += 2 * 60000
             return Tick.cli(self, *args)
 
         self.calls.clear()
@@ -632,6 +634,22 @@ class Tick(TickFixture):
         self.tick()
         self.assertEqual(self.rows()[-1]["reason"], "time_unknown")
 
+    def test_invalid_head_never_falls_back_or_overrides_state(self):
+        self.turn("invalid", UPDATED + 1)
+        for stamp in (float("inf"), "bad", NOW + 1):
+            with self.db:
+                self.db.execute("update journal_items set turn_completed_at=? where item_id='turn:invalid'",
+                                (stamp,))
+            for state, reason in (("done", "time_unknown"), ("working", "not_done")):
+                self.agent["state"] = state
+                self.tick(**ENABLED, always=[SID])
+                row = self.observations()[-1]
+                self.assertEqual((row["reason"], row["effective"]), (reason, "none"))
+                self.assertEqual(row["window_ms"], NOW + 1 if stamp == NOW + 1 else None)
+                self.assertEqual(row["c"], -1 / 60000 if stamp == NOW + 1 else None)
+                self.assertFalse(row["window_in_range"])
+        self.assertFalse(self.rows("attempts"))
+
     def test_pending_is_not_real_work(self):
         self.tick()
         with sqlite3.connect(self.state / "keeper.sqlite3") as db:
@@ -648,7 +666,7 @@ class Tick(TickFixture):
         self.db.execute("update journal_chat_state set epoch='new'")
         self.db.commit()
         self.tick()
-        self.assertEqual(self.rows()[-1]["reason"], "work_unknown")
+        self.assertEqual(self.rows()[-1]["reason"], "time_unknown")
 
     def test_window_closes_before_send(self):
         def slow(*args):
@@ -728,6 +746,42 @@ ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
 
 
 class Compatibility(TickFixture):
+    def test_reservations_survive_interruption_and_both_kinds_of_duplicate(self):
+        def interrupt(*args):
+            if args[:2] == ("agent", "wait"):
+                return {}
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                raise OSError
+            return TickFixture.cli(self, *args)
+
+        self.cli = interrupt
+        self.assertEqual(self.tick(**ENABLED), 2)
+        self.agent["updatedAt"] += 1
+        for result in ("unknown", "pending", "failed", "race", "sent"):
+            with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+                db.execute("update attempts set result=?", (result,))
+            unresolved = result in ("unknown", "pending")
+            self.assertEqual(self.tick(**ENABLED), 2 if unresolved else 0)
+            self.assertEqual(self.rows()[-1]["result"], result if unresolved else "duplicate")
+        self.assertEqual(len(self.rows("attempts")), 1)
+        self.agent["updatedAt"] = UPDATED
+        self.turn("next", UPDATED + 1)
+        self.assertEqual(self.tick(**ENABLED), 0)
+        self.assertEqual(self.rows()[-1]["result"], "duplicate")
+        self.assertEqual(self.rows("window_attempts"), [
+            dict(session_id=SID, epoch=EPOCH, completed_ms=UPDATED)
+        ])
+        self.agent["updatedAt"] += 1
+        self.assertEqual(self.tick(**ENABLED), 2)
+        with self.db:
+            self.db.execute("update journal_chat_state set epoch='next'")
+            self.db.execute("update journal_items set epoch='next'")
+        self.assertEqual(self.tick(**ENABLED), 2)
+        self.assertEqual(len(self.rows("window_attempts")), 3)
+        self.assertEqual(len(self.rows("attempts")), 3)
+        self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), 3)
+
     def test_window_milliseconds(self):
         for start, end in [(53, 59), (54, 58)]:
             for minute, offset, action in [
@@ -817,7 +871,13 @@ class Compatibility(TickFixture):
         self.cli = timeout
         self.tick(**ENABLED, always=[SID])
         row = self.observations()[-1]
-        self.assertEqual((row["reason"], row["send_c"]), ("compacted", 0))
+        self.assertEqual((row["reason"], row["c"]), ("early", 0))
+        self.assertNotIn("send_c", row)
+        self.agent["updatedAt"] = NOW
+        self.now += 55 * 60000
+        self.tick(**ENABLED, always=[SID])
+        row = self.observations()[-1]
+        self.assertEqual((row["reason"], row["send_c"]), ("compacted", 55))
         self.assertEqual(
             [a for a in self.calls if a[:2] == ("agent", "send")],
             [
@@ -925,8 +985,13 @@ class Compatibility(TickFixture):
         submission(EPOCH, "op", "input", NOW - 1)
         self.turn("reply", NOW, user="input")
         self.assertEqual(self.tick(), 0)
+        with self.db:
+            self.db.execute("update journal_items set hidden=1 where item_id='turn:reply'")
         self.assertEqual(self.tick(**options), 0)
         self.assertEqual(self.observations()[-1]["result"], "duplicate")
+        self.assertEqual(self.rows("window_attempts"), [])
+        with self.db:
+            self.db.execute("update journal_items set hidden=0 where item_id='turn:reply'")
         self.agent["updatedAt"] = NOW
         self.now += 55 * 60000
         self.assertEqual(self.tick(**options), 0)
@@ -988,6 +1053,9 @@ class Compatibility(TickFixture):
                 control=None,
                 effective="wake",
                 in_window=True,
+                window_clock="completed",
+                window_ms=NOW,
+                window_in_range=True,
                 miss=False,
                 safety="ok",
                 result="sent",

@@ -209,10 +209,12 @@ class Batch(Fixture):
             self.assertEqual([r["session_id"] for r in rows], list(map(str, range(200))))
 
     def test_repeated_chat_sees_early_before_miss(self):
-        self.agents *= 2
-        times = iter([NOW, UPDATED + 52 * 60000, UPDATED + 59 * 60000])
+        self.agent["updatedAt"] += 14 * 60000
+        self.agents *= 3
+        times = iter([NOW, UPDATED + 52 * 60000, UPDATED + 59 * 60000, UPDATED + 60 * 60000])
         self.periodic(clock=times.__next__)
-        self.assertEqual([r["action"] for r in self.observations()], ["none", "miss"])
+        self.assertEqual([r["action"] for r in self.observations()], ["none", "miss", "cold"])
+        self.assertEqual([r["miss"] for r in self.observations()], [False, True, False])
 
     def test_interruption_at_last_check_creates_no_reservation(self):
         def interrupt(*args):
@@ -474,6 +476,8 @@ class Daemon(Fixture):
 
     def test_reload_and_recovery(self):
         self.agent["updatedAt"] = self.first - 55 * 60000
+        with self.db:
+            self.db.execute("update journal_items set turn_completed_at=?", (self.agent["updatedAt"],))
         configs = iter([json.dumps(ENABLED), '{"send":false}', 'SECRET', '{}'])
 
         def wait(seconds):

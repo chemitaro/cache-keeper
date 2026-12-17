@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import io
 import json
 import sqlite3
@@ -14,6 +15,10 @@ from test_keeper import EPOCH, NOW, SID, UPDATED, TickFixture
 UUID = "abcd1234-1234-1234-1234-123456789abc"
 ITEM = f"legacy:claude:{UUID.upper()}:turn"
 START = 1_700_000_000_123_456_789
+
+
+def stamp(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()
 
 
 class PrefixFixture(TickFixture):
@@ -39,7 +44,11 @@ class PrefixFixture(TickFixture):
             sessionId=UUID.upper(),
             timestamp="2023-11-14T22:13:22Z",
         )
-        self.write(self.mark)
+        self.request = dict(type="api-request", sessionId=UUID.upper(),
+                            timestamp=stamp(UPDATED - 1000))
+        self.answer = dict(type="assistant", sessionId=UUID, timestamp=stamp(UPDATED),
+                           message={"usage": {"input_tokens": 1}})
+        self.write(self.mark, self.request, self.answer)
         self.identify(ITEM)
 
     def identify(self, item):
@@ -358,7 +367,7 @@ ENABLED = dict(send=True, owner_log_ready=True, verified=["claude"])
 
 
 class Patrol(PrefixFixture):
-    def held(self, reason="prefix_changed", control=None):
+    def held(self, reason="prefix_changed", control=None, checked_at=None):
         row = self.observations()[-1]
         for record in (row, self.rows()[-1]):
             self.assertEqual(
@@ -368,8 +377,13 @@ class Patrol(PrefixFixture):
         self.assertEqual(
             (row["control"], row["effective"], row["miss"]), (control, "none", False)
         )
-        self.assertNotIn("send_ms", row)
-        self.assertNotIn("send_c", row)
+        if checked_at is None:
+            self.assertNotIn("send_ms", row)
+            self.assertNotIn("send_c", row)
+        else:
+            self.assertEqual(row["send_ms"], checked_at)
+            self.assertEqual(row["send_c"], (checked_at - UPDATED) / 60000)
+        self.assertFalse(self.rows("window_attempts"))
         self.assertFalse(self.rows("attempts"))
         self.assertFalse(self.rows("sends"))
         self.assertFalse(any(call[:2] == ("agent", "send") for call in self.calls))
@@ -382,7 +396,8 @@ class Patrol(PrefixFixture):
         settings.touch()
         os.utime(settings, ns=(START, START + 1))
         self.write(
-            initial, dict(self.mark, timestamp="2023-11-14T22:13:21Z"), self.shape
+            initial, dict(self.mark, timestamp="2023-11-14T22:13:21Z"), self.shape,
+            self.request, self.answer
         )
         skill = self.claude / "skills/demo/SKILL.md"
         skill.parent.mkdir(parents=True)
@@ -399,6 +414,133 @@ class Patrol(PrefixFixture):
             self.assertEqual(len(self.rows("attempts")), count)
             self.assertEqual(len(self.rows("sends")), count)
             self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), count)
+
+    def test_completion_window_in_both_modes(self):
+        self.agent["updatedAt"] = UPDATED + 14 * 60000
+        self.bots = [dict(name="bot", paused=False)]
+        self.cli = self.submit
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.rows()[-1]["action"], "wake")
+        self.assertEqual(k.tick(self.root, self.state, ENABLED, self.cli,
+                                lambda: NOW, scheduled_ms=NOW), 0)
+        self.assertEqual([r["result"] for r in self.rows()], ["observe", "sent"])
+        for row, decision in zip(self.observations(), self.rows()):
+            self.assertEqual((row["b"], row["c"], decision["age_min"]), (41, 55, 41))
+            self.assertEqual((row["window_clock"], row["window_ms"], row["window_in_range"]),
+                             ("completed", UPDATED, True))
+            self.assertFalse(row["in_window"])
+            self.assertEqual(row["reason"], "home")
+            self.assertNotIn(UUID, json.dumps(row).lower())
+            self.assertNotIn(str(self.root), json.dumps(row))
+        self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), 1)
+
+    def test_completion_boundaries_and_reverse_skew(self):
+        for start, end in ((53, 59), (54, 58)):
+            for minute in (start, end):
+                for offset in (-1, 0, 1):
+                    elapsed = minute * 60000 + offset
+                    self.now = UPDATED + elapsed
+                    self.agent["updatedAt"] = self.now - 41 * 60000
+                    self.tick(start=start, end=end, always=[SID])
+                    row = self.observations()[-1]
+                    inside = start * 60000 <= elapsed < end * 60000
+                    self.assertEqual(row["window_in_range"], inside)
+                    outside = "none" if elapsed < start * 60000 else "cold"
+                    self.assertEqual(row["effective"], "wake" if inside else outside)
+                    self.assertEqual(row["control"], "always" if inside else None)
+        self.now = UPDATED + 41 * 60000
+        self.agent["updatedAt"] = self.now - 55 * 60000
+        self.tick(**ENABLED, always=[SID])
+        self.assertEqual(self.rows()[-1]["reason"], "early")
+        for provider in ("codex", "antigravity"):
+            self.agent["agent"] = provider
+            self.tick(**ENABLED)
+            row = self.observations()[-1]
+            self.assertEqual((row["window_clock"], row["window_ms"], row["effective"]),
+                             ("updated", self.agent["updatedAt"], "wake"))
+        self.assertFalse(self.rows("attempts"))
+
+    def test_streak_recheck_uses_completion(self):
+        self.agent["updatedAt"] += 14 * 60000
+        self.tick()
+        for i in range(26):
+            item = ITEM if i == 0 else "turn:" + str(i)
+            if i:
+                self.turn(str(i), UPDATED - i * 3000000)
+            with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+                db.execute("insert into attempts values(?,?,?,'sent',null,null,null,?)",
+                           (SID, EPOCH, i, item))
+            if i == 24:
+                self.calls.clear()
+                self.tick(always=[SID])
+                self.assertEqual(self.observations()[-1]["streak"], 25)
+                self.assertEqual(self.observations()[-1]["effective"], "wake")
+                self.assertEqual(sum(c[1] == "worker-list" for c in self.calls), 1)
+
+        def unavailable(*args):
+            if args[1] == "worker-list" and args in self.calls:
+                raise OSError
+            return TickFixture.cli(self, *args)
+
+        self.calls.clear()
+        self.cli = unavailable
+        self.tick(**ENABLED, always=[SID])
+        row = self.observations()[-1]
+        self.assertEqual((row["streak"], row["warning"], row["safety"]),
+                         (26, "unavailable", "worker_unknown"))
+        self.assertFalse(self.rows("window_attempts"))
+
+    def test_legacy_update_can_expire_independently(self):
+        self.identify("old")
+        self.agent["updatedAt"] = NOW - 59 * 60000 + 1
+        self.recheck(lambda: setattr(self, "now", NOW + 1))
+        self.held("api_unknown", checked_at=NOW + 1)
+        self.tick(**ENABLED)
+        self.held("api_unknown")
+
+    def test_latest_api_evidence(self):
+        pair = (self.request, self.answer)
+        for rows in (
+            (), (self.answer,), (self.request,), (*pair, self.request),
+            (dict(self.request, sessionId="other"), self.answer),
+            (self.request, dict(self.answer, isSidechain=True)),
+            (*pair, dict(self.request, timestamp="bad"), self.answer),
+            (*pair, dict(self.answer, timestamp=None)),
+            (*pair, dict(self.answer, timestamp=stamp(UPDATED + 1))),
+            (*pair, dict(self.answer, timestamp=stamp(UPDATED - 2000))),
+            (*pair, dict(self.answer, message={"usage": {}})),
+            (*pair, dict(self.answer, message={"usage": [1]})),
+            (*pair, dict(self.answer, message=None)),
+            (dict(self.request, timestamp=stamp(0)), self.answer),
+        ):
+            with self.subTest(rows=rows):
+                self.write(self.mark, self.shape, *rows)
+                self.assertEqual(self.tick(always=[SID]), 0)
+                self.held("api_unknown", "always")
+        self.write(self.mark, dict(self.request, timestamp="bad"), *pair,
+                   dict(self.request, isSidechain=True), dict(self.answer, sessionId="other"))
+        self.tick()
+        self.assertEqual(self.rows()[-1]["action"], "wake")
+
+    def test_api_age_and_recheck(self):
+        boundary = NOW - 60 * 60000
+        expired = dict(self.request, timestamp=stamp(boundary))
+        self.write(self.mark, expired, self.answer)
+        self.tick()
+        self.held("api_expired")
+        fresh = dict(self.request, timestamp=stamp(boundary + 1))
+        for rows, reason in (
+            ((self.request, self.answer), "api_unknown"),
+            ((fresh, dict(self.answer, timestamp=stamp(UPDATED - 1))), "api_unknown"),
+            ((fresh,), "api_unknown"),
+            ((expired, self.answer), "api_expired"),
+        ):
+            self.write(self.mark, fresh, self.answer)
+            self.recheck(lambda: self.write(self.mark, *rows))
+            self.held(reason, checked_at=NOW)
+        self.write(self.mark, fresh, self.answer)
+        self.recheck(lambda: setattr(self, "now", NOW + 1))
+        self.held("api_expired", checked_at=NOW + 1)
 
     def test_size_and_modes(self):
         self.write(self.mark, self.shape)
@@ -433,7 +575,7 @@ class Patrol(PrefixFixture):
 
     def test_late_change_and_missing(self):
         settings = self.claude / "settings.json"
-        self.write(self.mark, self.shape)
+        self.write(self.mark, self.shape, self.request, self.answer)
         settings.touch()
         os.utime(settings, ns=(START, START + 1))
 
@@ -446,6 +588,20 @@ class Patrol(PrefixFixture):
         settings.unlink()
         self.recheck(self.path.unlink)
         self.held("prefix_unknown")
+
+    def test_clock_reversal_cannot_make_update_future_at_send(self):
+        self.agent["updatedAt"] = NOW
+        self.recheck(lambda: setattr(self, "now", NOW - 1))
+        self.assertEqual(self.rows()[-1]["result"], "changed")
+        self.assertFalse(self.rows("attempts"))
+
+    def test_invalid_fresh_listing(self):
+        for change in ({"updatedAt": float(UPDATED)}, {"updatedAt": UPDATED + 1},
+                       {"kind": "other"}, {"agent": "codex"}, {"state": "working"}):
+            self.recheck(lambda: setattr(self, "agents", [dict(self.agent, **change)]))
+            self.assertEqual(self.rows()[-1]["result"], "changed")
+            self.agents = [self.agent]
+        self.assertFalse(self.rows("attempts"))
 
     def test_new_turn_completion_worktree_or_epoch(self):
         for field, value in (
@@ -476,6 +632,7 @@ class Patrol(PrefixFixture):
                 )
 
     def test_controls_roles_and_safety(self):
+        self.agent["updatedAt"] += 14 * 60000
         (self.claude / "settings.json").touch()
         self.bots = [dict(name="bot", paused=False)]
         for options in ({}, ENABLED):
@@ -534,10 +691,11 @@ class Patrol(PrefixFixture):
             )
         self.tick(**ENABLED, always=[SID])
         self.assertEqual(self.observations()[-1]["safety"], "unsafe_c")
-        self.assertEqual(self.rows()[-1]["reason"], "compacted")
+        self.assertEqual(self.rows()[-1]["reason"], "outside_window")
         self.assertFalse(self.rows("attempts"))
 
     def test_window_expires_during_second_read(self):
+        self.agent["updatedAt"] += 14 * 60000
         original = json.loads
         reads = 0
 
@@ -606,17 +764,26 @@ class Patrol(PrefixFixture):
                 timestamp="2023-11-14T22:13:21Z",
                 attachment=dict(type="instructions", reason="session_start"),
             ),
+            self.request, self.answer,
         )
         self.cli = self.submit
         self.assertEqual(self.tick(), 0)
         self.assertEqual(self.rows()[-1]["reason"], "recent")
         self.assertEqual(self.tick(**ENABLED), 0)
         self.assertEqual(self.rows()[-1]["result"], "sent")
+        with self.db:
+            self.db.execute("update journal_items set hidden=1 where item_id='ping'")
         self.assertEqual(self.tick(**ENABLED), 0)
         self.assertEqual(self.rows()[-1]["result"], "duplicate")
         self.assertEqual(len(self.rows("attempts")), 1)
 
     def test_late_hold_preserves_budget(self):
+        self.check_budget(lambda: (self.claude / "settings.json").touch(), "prefix_changed")
+
+    def test_late_api_hold_preserves_budget(self):
+        self.check_budget(lambda: self.write(self.mark, self.request), "api_unknown")
+
+    def check_budget(self, change, reason):
         for i in range(11):
             sid = f"sample-{i}"
             self.agents.append(dict(self.agent, orcaSessionId=sid))
@@ -633,16 +800,22 @@ class Patrol(PrefixFixture):
 
         def cli(*args):
             if args == ("agent", "list") and args in self.calls:
-                (self.claude / "settings.json").touch()
+                change()
             return self.submit(*args)
 
         self.cli = cli
         self.assertEqual(self.tick(**ENABLED), 0)
-        self.assertEqual(self.rows()[0]["reason"], "prefix_changed")
+        self.assertEqual(self.rows()[0]["reason"], reason)
         self.assertEqual(self.rows()[-1]["result"], "limit")
         self.assertEqual(len(self.rows("attempts")), 10)
         self.assertEqual(len(self.rows("sends")), 10)
         self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), 10)
+
+    def test_legacy_requires_update_in_range(self):
+        for minutes, expected in ((53, None), (55, None), (59, "api_unknown"),
+                                  (41, "api_unknown")):
+            self.assertEqual(k.api_hold(None, UPDATED, NOW, NOW - minutes * 60000, {}),
+                             expected)
 
     def test_legacy_bypasses_missing_source_in_both_modes(self):
         self.identify("old-format")
@@ -755,6 +928,7 @@ class Command(PrefixFixture):
         self.assertEqual(
             set(self.observations()[-1]),
             set(
+                "window_clock window_ms window_in_range "
                 "tick_ms at_ms hint in_window session_id epoch updated_ms state role provider a b c "
                 "compacted mark_ms streak action reason control effective miss result warning safety".split()
             ),

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -50,6 +50,8 @@ def decide(chat, start=53, idle=180, end=59):
         return Decision("none", "bot_inactive")
     if chat.state != "done":
         return Decision("none", "not_done")
+    if chat.age is None or chat.age < 0:
+        return Decision("none", "time_unknown")
     if chat.age < start:
         return Decision("none", "early")
     if chat.age >= end:
@@ -90,6 +92,9 @@ def ledger(path):
         CREATE TABLE IF NOT EXISTS attempts(
             session_id TEXT,epoch TEXT,updated_ms INTEGER,result TEXT,request TEXT,
             op TEXT,delivery TEXT,turn_id TEXT,PRIMARY KEY(session_id,epoch,updated_ms));
+        CREATE TABLE IF NOT EXISTS window_attempts(
+            session_id TEXT NOT NULL, epoch TEXT NOT NULL, completed_ms NUMERIC NOT NULL,
+            PRIMARY KEY(session_id,epoch,completed_ms));
         PRAGMA user_version=1;
     """)
     return db
@@ -126,7 +131,7 @@ def history(log, db, sid, epoch, now, chat):
     }
     work_ms = None
     for index, (turn, completed, compact) in enumerate(turns(db, sid, epoch)):
-        if not isinstance(completed, (float, int)) or completed <= 0:
+        if not isinstance(completed, (float, int)) or not math.isfinite(completed) or completed <= 0:
             return
         if index == 0:
             chat.latest = (turn, completed)
@@ -263,6 +268,7 @@ def reject_nonfinite(value):
 
 def read_launch(path, uid):
     stamps = {}
+    request = response = None
     cwd = None
     before = fingerprint(path.lstat())
     with regular_reader(path) as stream:
@@ -280,6 +286,15 @@ def read_launch(path, uid):
             ):
                 continue
             kind = row.get("type")
+            if kind == "api-request":
+                request = row.get("timestamp")
+                response = None
+                continue
+            if kind == "assistant":
+                message = row.get("message")
+                usage = message.get("usage") if isinstance(message, dict) else None
+                response = row.get("timestamp") if isinstance(usage, dict) and usage else None
+                continue
             if kind == "attachment":
                 attachment = row.get("attachment")
                 if (
@@ -296,25 +311,29 @@ def read_launch(path, uid):
     times = [timestamp_ns(stamp) for stamp in stamps.values()]
     if min(times) <= 0:
         raise ValueError
-    return PrefixStart(max(times), cwd)
+    try:
+        api = (timestamp_ns(request), timestamp_ns(response))
+    except PREFIX_ERRORS:
+        api = (None, None)
+    return PrefixStart(max(times), cwd), api
 
 
-def prefix_start(latest, worktree, directory, now):
-    """Return None for legacy turns, a hold reason on error, or the redraw time and cwd."""
+def launch_evidence(latest, worktree, directory, now):
+    """Legacy turns have no API record. A malformed pair is distinct from legacy."""
     item = latest[0] if latest else None
     if not isinstance(item, str) or not item:
-        return "prefix_unknown"
+        return "prefix_unknown", None
     if not item.startswith("legacy:claude:"):
-        return None
+        return None, None
     uid, _, suffix = item.removeprefix("legacy:claude:").partition(":")
     if not CLAUDE_ID.fullmatch(uid) or not suffix:
-        return "prefix_unknown"
+        return "prefix_unknown", None
     try:
         completed = latest[1]
         if type(completed) not in (int, float) or not math.isfinite(completed):
             raise ValueError
         path = transcript(directory, uid.lower())
-        start = read_launch(path, uid.lower())
+        start, api = read_launch(path, uid.lower())
         if start.ns > min(completed, now) * 1_000_000:
             raise ValueError
         location = Path(start.cwd)
@@ -324,9 +343,13 @@ def prefix_start(latest, worktree, directory, now):
             expected = Path(worktree.partition("::")[2])
             if expected.is_absolute() and not location.samefile(expected):
                 raise ValueError
-        return start
+        return start, api
     except PREFIX_ERRORS:
-        return "prefix_unknown"
+        return "prefix_unknown", None
+
+
+def prefix_start(latest, worktree, directory, now):
+    return launch_evidence(latest, worktree, directory, now)[0]
 
 
 def mapping(data):
@@ -399,7 +422,20 @@ def prefix_changes(start, directory, user):
 def check_prefix(latest, worktree, now, claude_dir, claude_json):
     directory = claude_dir or Path.home() / ".claude"
     user = claude_json or Path.home() / ".claude.json"
-    return prefix_changes(prefix_start(latest, worktree, directory, now), directory, user)
+    start, api = launch_evidence(latest, worktree, directory, now)
+    return prefix_changes(start, directory, user), api
+
+
+def api_hold(api, completed, now, updated, config):
+    if api is None:
+        age = (now - updated) / MINUTE
+        return None if config.get("start", 53) <= age < config.get("end", 59) else "api_unknown"
+    request, response = api
+    if request is None or not 0 < request <= response <= completed * 1_000_000 <= now * 1_000_000:
+        return "api_unknown"
+    if now * 1_000_000 - request >= 3600 * 10**9:
+        return "api_expired"
+    return None
 
 
 INSERT_DECISION = "insert into decisions values(?,?,?,?,?,?,?,?,?,?,?)"
@@ -494,14 +530,15 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
             chat.always = sid in config.get("always", [])
             if epoch:
                 history(log, db, sid, epoch, now, chat)
+            claude = a["agent"] == "claude"
+            window_ms, age = updated, chat.age
+            if claude:
+                window_ms = chat.latest[1] if chat.latest else None
+                age = chat.completed if valid else None
+            in_range = age is not None and config.get("start", 53) <= age < config.get("end", 59)
             warning = None
             inventory = active
-            if (
-                chat.streak >= 26
-                and status == "done"
-                and valid
-                and config.get("start", 53) <= chat.age < config.get("end", 59)
-            ):
+            if chat.streak >= 26 and status == "done" and in_range:
                 try:
                     inventory = workers(cli)
                     warning = "rechecked"
@@ -519,13 +556,14 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 chat.role = "home"
             elif sid in bots and chat.role == "chat":
                 chat.role = "bot"
+            window = replace(chat, age=age)
             if not valid:
                 choice = Decision("none", "time_unknown")
             elif not epoch:
                 choice = Decision("none", "epoch_unknown")
             else:
                 choice = decide(
-                    chat,
+                    window,
                     config.get("start", 53),
                     config.get("idle", 180),
                     config.get("end", 59),
@@ -556,16 +594,17 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 choice = Decision("none", "receipt_unknown")
                 result = unresolved[0]
                 exit_code = 2
-            control, effective = controls(chat, choice, config)
+            control, effective = controls(window, choice, config)
             safety = "ok" if safe(chat.completed) else "unsafe_c"
             if warning == "unavailable":
                 safety = "worker_unknown"
             check = {}
             sending = False
             if effective == "wake" and safety == "ok" and a["agent"] == "claude":
-                hold = check_prefix(
+                hold, api = check_prefix(
                     chat.latest, a.get("worktreeId"), now, claude_dir, claude_json
                 )
+                hold = hold or api_hold(api, chat.latest[1], now, updated, config)
                 if hold:
                     choice = Decision("none", hold)
                     effective = "none"
@@ -595,12 +634,13 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                             chat.latest,
                             claude_dir,
                             claude_json,
+                            api,
                         )
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                         result = "unknown"
                     if result in ("unknown", "pending", "unmatched", "race", "failed"):
                         exit_code = 2
-                    if result in ("prefix_changed", "prefix_unknown"):
+                    if result in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired"):
                         choice = Decision("none", result)
                         effective = "none"
                         result = "observe"
@@ -629,6 +669,9 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 role=chat.role,
                 provider=a["agent"],
                 a=chat.work,
+                window_clock="completed" if claude else "updated",
+                window_ms=window_ms,
+                window_in_range=in_range,
                 b=chat.age,
                 c=chat.completed,
                 compacted=chat.compacted,
@@ -836,6 +879,7 @@ def send(
     previous=None,
     claude_dir=None,
     claude_json=None,
+    previous_api=None,
 ):
     worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
@@ -848,9 +892,10 @@ def send(
         fresh["truncated"]
         or len(matches) != 1
         or generation != (epoch,)
+        or type(matches[0].get("updatedAt")) is not int
         or matches[0].get("worktreeId") != worktree
         or any(
-            matches[0][field] != a[field]
+            matches[0].get(field) != a[field]
             for field in ("kind", "agent", "updatedAt", "state")
         )
         or matches[0]["state"] != "done"
@@ -862,7 +907,7 @@ def send(
     if previous is not None and (not latest or latest[:2] != previous):
         return "changed"
     if a["agent"] == "claude":
-        hold = check_prefix(latest, worktree, clock(), claude_dir, claude_json)
+        hold, api = check_prefix(latest, worktree, clock(), claude_dir, claude_json)
         if hold:
             return hold
     now = clock()
@@ -875,16 +920,29 @@ def send(
     )
     if not safe(check["send_c"]):
         return "unsafe_c"
-    if not start <= (now - a["updatedAt"]) / MINUTE < config.get("end", 59):
+    if a["updatedAt"] > now:
+        return "changed"
+    age = check["send_c"] if a["agent"] == "claude" else (now - a["updatedAt"]) / MINUTE
+    if not start <= age < config.get("end", 59):
         return "expired"
+    if a["agent"] == "claude":
+        hold = api_hold(api, completed, now, a["updatedAt"], config)
+        if hold:
+            return hold
+        if api != previous_api:
+            return "api_unknown"
     if isinstance(cli, Cli):
         cli.available()
     with log:
         if not log.execute(
-            "insert or ignore into attempts(session_id,epoch,updated_ms,result) values(?,?,?,'unknown')",
-            key,
+            """insert into attempts(session_id,epoch,updated_ms,result)
+            select ?,?,?,'unknown' where not exists (
+                select 1 from window_attempts where session_id=? and epoch=? and completed_ms=?
+            ) on conflict(session_id,epoch,updated_ms) do nothing""",
+            (*key, sid, epoch, completed),
         ).rowcount:
             return "duplicate"
+        log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     reply = cli(
         "agent",
         "send",
