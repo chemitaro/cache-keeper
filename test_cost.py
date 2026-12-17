@@ -276,3 +276,145 @@ class Measurement(Records, unittest.TestCase):
         self.assertEqual(self.measure()["saved"], 0)
         self.turn(E+2*86400000, True, result="pending")
         self.assertEqual(self.measure()["wake"], 194000)
+
+
+import test_keeper as fixture
+
+
+class Patrol(fixture.TickFixture):
+    def setUp(self):
+        super().setUp()
+        self.path = self.state / "keeper.sqlite3"
+        self.tick()
+
+    def seed(self, week, status="open", stop=None, provider="claude"):
+        with sqlite3.connect(self.path) as db:
+            db.execute("insert into cost_weeks(provider,week,reservations,status,stop) values(?,?,1,?,?)",
+                       (provider, week, status, stop))
+
+    def test_stop(self):
+        self.seed(W, "over", "cost_over")
+        self.tick(**fixture.ENABLED, always=[fixture.SID])
+        self.assertFalse(self.rows("attempts"))
+        for row in (self.rows()[-1], self.observations()[-1]):
+            self.assertEqual((row["reason"], row["action"], row["result"]),
+                             ("cost_over", "none", "observe"))
+        self.assertEqual(self.observations()[-1]["effective"], "none")
+        self.tick(send=False)
+        self.assertNotEqual(self.rows()[-1]["reason"], "cost_over")
+
+    def test_late(self):
+        self.seed(W)
+        self.seed(E, "over", "cost_over", "other")
+        self.seed(E+k.WEEK, "unknown")
+        with patch("sys.stderr") as err, patch.object(k, "measure_cost", side_effect=AssertionError):
+            self.now = E+86400000-1
+            self.tick()
+            self.assertIsNone(self.rows("cost_weeks")[0]["cost_late"])
+            self.now += 1
+            self.tick()
+            self.now = fixture.NOW
+            self.tick()
+            self.assertEqual(self.rows("cost_weeks")[0]["cost_late"], E+86400000)
+            self.assertEqual(str(err.write.call_args_list).count("cost_late"), 1)
+        with self.assertRaises(AssertionError):
+            self.tick(**fixture.ENABLED)
+        self.assertEqual(len(self.rows("attempts")), 1)
+
+    def test_stop_during_check(self):
+        def cli(*args):
+            if args == ("agent", "list") and args in self.calls:
+                self.seed(W, "unknown", "cost_unknown_streak")
+            return self.cli(*args)
+        self.calls.clear()
+        k.tick(self.root, self.state, fixture.ENABLED, cli, lambda: self.now)
+        self.assertFalse(self.rows("attempts"))
+        self.assertEqual(self.rows()[-1]["reason"], "cost_unknown_streak")
+
+    def test_boundary(self):
+        monday = 2000073600000
+        monday += (4 - monday//86400000) % 7 * 86400000
+        for offset in (-1, 0, 1):
+            self.now = monday+offset
+            self.agent["updatedAt"] = self.now-55*M
+            self.turn(str(offset), self.agent["updatedAt"])
+            def fake(*args):
+                if args[:2] == ("agent", "send"):
+                    return {}
+                return self.cli(*args)
+            k.tick(self.root, self.state, fixture.ENABLED, fake, lambda: self.now)
+            with sqlite3.connect(self.path) as db:
+                db.execute("update attempts set result='failed'")
+        self.assertEqual([(r["week"], r["reservations"]) for r in self.rows("cost_weeks")],
+                         [(monday-k.WEEK, 1), (monday, 2)])
+
+    def test_indices_rollback(self):
+        with sqlite3.connect(self.path) as db:
+            for query, name in ((k.OPEN_WEEK, "cost_open"), (k.STOP_WEEK, "cost_stopped")):
+                self.assertIn(name, str(db.execute("explain query plan "+query).fetchall()))
+            db.execute("""create trigger fail before insert on cost_weeks
+                begin select raise(abort,'fail'); end""")
+        self.assertEqual(self.tick(**fixture.ENABLED), 2)
+        for table in ("attempts", "window_attempts", "cost_weeks"):
+            self.assertFalse(self.rows(table))
+
+    def test_week_changes_in_transaction(self):
+        monday = k.week_start(fixture.NOW) + k.WEEK
+        self.agent["updatedAt"] = monday-55*M
+        self.turn("boundary", self.agent["updatedAt"])
+        checks = []
+        def fake(*args):
+            if args[:2] == ("agent", "send"):
+                return {}
+            if args == ("agent", "list"):
+                checks.append(args)
+            return self.cli(*args)
+        def clock():
+            if len(checks) == 2:
+                checks.append("checked")  # prefix inspection
+            elif len(checks) == 3:
+                checks.append("day")
+            elif len(checks) >= 4:
+                return monday
+            return monday-1
+        k.tick(self.root, self.state, fixture.ENABLED, fake, clock)
+        self.assertEqual(self.rows("attempts")[0]["cost_ms"], monday)
+        self.assertEqual(self.rows("cost_weeks")[0]["week"], monday)
+
+    def test_streak(self):
+        with sqlite3.connect(self.path) as db:
+            for previous, provider, gap, expect in (
+                ("unknown", "claude", 1, "cost_unknown_streak"),
+                ("unknown", "claude", 2, None), ("under", "claude", 1, None),
+                ("unknown", "other", 1, None)):
+                db.execute("delete from cost_weeks")
+                db.execute("insert into cost_weeks(provider,week,status,reservations) values(?,?,?,1)",
+                           (provider, E-gap*k.WEEK, previous))
+                self.assertEqual(k.stop_reason(db, E, "unknown"), expect)
+                self.assertEqual(k.stop_reason(db, E, "over"), "cost_over")
+                self.assertIsNone(k.stop_reason(db, E, "equal"))
+
+
+class Migration(unittest.TestCase):
+    def test_nine_columns_and_rollback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"old.db"
+            db = sqlite3.connect(path)
+            db.executescript("""
+                pragma user_version=1;
+                create table attempts(session_id text,epoch text,updated_ms integer,result text,
+                    request text,op text,delivery text,turn_id text,quota_day integer,
+                    primary key(session_id,epoch,updated_ms));
+                insert into attempts values('s','g',1,'sent',null,null,null,'old',4);
+            """)
+            db.close()
+            db = k.ledger(path)
+            with db:
+                db.execute("""insert into attempts(session_id,epoch,updated_ms,result,quota_day)
+                    values('s','g',2,'unknown',4)""")
+                db.execute("update attempts set result='failed' where updated_ms=2")
+            self.assertEqual(db.execute("select result,quota_day,cost_ms from attempts").fetchall(),
+                             [("sent", 4, None), ("failed", 4, None)])
+            self.assertEqual(db.execute("pragma user_version").fetchone(), (1,))
+            self.assertFalse(db.execute("select * from cost_weeks").fetchall())
+            db.close()

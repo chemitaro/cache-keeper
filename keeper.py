@@ -102,8 +102,21 @@ def ledger(path):
             PRIMARY KEY(session_id,epoch,completed_ms));
         PRAGMA user_version=1;
     """)
-    if not any(column[1] == "quota_day" for column in db.execute("pragma table_info(attempts)")):
-        db.execute("alter table attempts add column quota_day INTEGER")
+    columns = {column[1] for column in db.execute("pragma table_info(attempts)")}
+    for name, kind in (("quota_day", "INTEGER"), ("cost_ms", "INTEGER"),
+                       ("cost_anchor", "TEXT"), ("cost_done_ms", "INTEGER")):
+        if name not in columns:
+            db.execute(f"alter table attempts add column {name} {kind}")
+    db.executescript("""
+        CREATE INDEX IF NOT EXISTS cost_time ON attempts(cost_ms);
+        CREATE TABLE IF NOT EXISTS cost_weeks(
+            provider TEXT NOT NULL, week INTEGER NOT NULL, reservations INTEGER NOT NULL,
+            status TEXT NOT NULL, report TEXT, decided_ms INTEGER, resumed_ms INTEGER,
+            stop TEXT, cost_late INTEGER, PRIMARY KEY(provider, week));
+        CREATE INDEX IF NOT EXISTS cost_open ON cost_weeks(provider,week) WHERE status='open';
+        CREATE INDEX IF NOT EXISTS cost_stopped ON cost_weeks(provider,week)
+            WHERE stop IS NOT NULL AND resumed_ms IS NULL;
+    """)
     return db
 
 
@@ -646,6 +659,39 @@ def private_state(state):
         raise ValueError("private directory required")
 
 
+OPEN_WEEK = """select week,cost_late from cost_weeks
+    where provider='claude' and status='open' order by week limit 1"""
+STOP_WEEK = """select week,stop from cost_weeks where provider='claude'
+    and stop is not null and resumed_ms is null order by week limit 1"""
+
+
+def stop_reason(log, week, status):
+    if status == "over":
+        return "cost_over"
+    if status == "unknown" and log.execute("""select 1 from cost_weeks
+            where provider='claude' and week=? and status='unknown'""", (week-WEEK,)).fetchone():
+        return "cost_unknown_streak"
+
+
+def cost_hold(log, now):
+    stopped = log.execute(STOP_WEEK).fetchone()
+    if stopped:
+        return stopped[1]
+    if log.execute("""select 1 from cost_weeks where provider='claude'
+                      and status='open' and week>? limit 1""", (week_start(now),)).fetchone():
+        return "cost_clock"
+
+
+def detect_late(log, now):
+    row = log.execute(OPEN_WEEK).fetchone()
+    if row and row[1] is None and now >= row[0] + WEEK + DAY_MS:
+        with log:
+            changed = log.execute("""update cost_weeks set cost_late=? where provider='claude'
+                and week=? and status='open' and cost_late is null""", (now, row[0])).rowcount
+        if changed:
+            print("cache-keeper: cost_late", file=sys.stderr)
+
+
 def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
          scheduled_ms=None, tick_ms=None, settings_history=None):
     if settings_history is None:
@@ -660,6 +706,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
         lock = stack.enter_context((state / "tick.lock").open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         log = stack.enter_context(closing(ledger(state / "keeper.sqlite3")))
+        detect_late(log, tick_ms)
         # Charge undated reservations from older versions once, even on observation ticks.
         if log.execute("select 1 from attempts where quota_day is null limit 1").fetchone():
             with log:
@@ -686,7 +733,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 if args[4] is None:
                     cli("agent", "wait", args[3], "--timeout", "1")
                     exit_code = 2
-                elif settle(log, db, cli, *args) != "sent":
+                elif settle(log, db, cli, *args, clock) != "sent":
                     exit_code = 2
             except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                 exit_code = 2
@@ -805,32 +852,40 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 and a["agent"] == "claude"
                 and a["agent"] in config.get("verified", [])
             ):
-                if budget == 0:
+                hold = cost_hold(log, now)
+                if hold:
+                    choice = Decision("none", hold)
+                    effective = "none"
+                elif budget == 0:
                     result = "limit"
                 else:
                     decisions.flush()
                     sending = True
                     try:
-                        result = send(
-                            log,
-                            db,
-                            cli,
-                            a,
-                            epoch,
-                            config,
-                            clock,
-                            check,
-                            chat.latest,
-                            claude_dir,
-                            claude_json,
-                            api, settings_history, (str(root), sid, epoch), proof,
-                        )
+                        for retry in range(2):
+                            result = send(
+                                log,
+                                db,
+                                cli,
+                                a,
+                                epoch,
+                                config,
+                                clock,
+                                check,
+                                chat.latest,
+                                claude_dir,
+                                claude_json,
+                                api, settings_history, (str(root), sid, epoch), proof,
+                            )
+                            if result != "cost_clock":
+                                break
                     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                         result = "unknown"
                     if result in ("unknown", "pending", "unmatched", "race", "failed"):
                         exit_code = 2
                     if result in ("prefix_changed", "prefix_unknown", "api_unknown",
-                                  "api_expired", "daily_limit"):
+                                  "api_expired", "daily_limit", "cost_over",
+                                  "cost_unknown_streak", "cost_clock"):
                         choice = Decision("none", result)
                         effective = "none"
                         result = "observe"
@@ -1005,7 +1060,7 @@ def bot_chats(cli):
 DEFAULT_MESSAGE = "[見張り番] 定期連絡です。作業せず NO_REPLY だけで答えてください。"
 
 
-def settle(log, db, cli, sid, epoch, updated, request, op, delivery):
+def settle(log, db, cli, sid, epoch, updated, request, op, delivery, clock):
     key = (sid, epoch, updated)
     row = db.execute(
         """select j.item_id,j.submitted_at,j.queued
@@ -1051,10 +1106,14 @@ def settle(log, db, cli, sid, epoch, updated, request, op, delivery):
         return "unmatched"
     with log:
         log.execute(
-            """update attempts set result=?,turn_id=? where session_id=? and epoch=? and updated_ms=?""",
-            (result, turns[0][0] if result == "sent" else None, *key),
+            """update attempts set result=?,turn_id=?,cost_done_ms=? where session_id=? and epoch=? and updated_ms=?""",
+            (result, turns[0][0] if result == "sent" else None, clock(), *key),
         )
     return result
+
+
+def week_start(ms):
+    return ms - (ms - 4 * DAY_MS) % WEEK
 
 
 def send(
@@ -1132,6 +1191,11 @@ def send(
     day = now // DAY_MS
     with log:
         log.execute("begin immediate")
+        if week_start(clock()) != week_start(now):
+            return "cost_clock"
+        hold = cost_hold(log, now)
+        if hold:
+            return hold
         if log.execute(
             """select 1 from attempts where session_id=? and epoch=? and updated_ms=?
                union all
@@ -1145,8 +1209,13 @@ def send(
         if used >= DAILY_LIMIT:
             return "daily_limit"
         log.execute(
-            """insert into attempts(session_id,epoch,updated_ms,result,quota_day)
-               values(?,?,?,'unknown',?)""", (*key, day),
+            """insert into attempts(session_id,epoch,updated_ms,result,quota_day,cost_ms,cost_anchor)
+               values(?,?,?,'unknown',?,?,?)""", (*key, day, now, latest[0]),
+        )
+        log.execute(
+            """insert into cost_weeks(provider,week,reservations,status) values('claude',?,1,'open')
+               on conflict(provider,week) do update set reservations=reservations+1""",
+            (week_start(now),),
         )
         log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     reply = cli(
@@ -1181,7 +1250,7 @@ def send(
             where session_id=? and epoch=? and updated_ms=?""",
             (request, op, delivery, *key),
         )
-    return settle(log, db, cli, *key, request, op, delivery)
+    return settle(log, db, cli, *key, request, op, delivery, clock)
 
 
 def load_config(path):
