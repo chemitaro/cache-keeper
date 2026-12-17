@@ -29,3 +29,50 @@
 - P2 は FQG-weekly-config-exit の1件。Codex 未導入でも週次ジョブの設定不正時の終了値が1から64に変わる。手引きは64を記載している。情報として残し、修正なし。
 - 追加の Gemini 4 Neon は UI_CONTRACT_MISMATCH で未送信（終了20）。仕様側も recover で遅着なしを確認。再送なし。
 - 統合時の合成試験は296件成功。合格コミットで `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check a272e168b1272b12b9f4f5aa6666974d31a2e478 HEAD` は順に終了0、0。実機の効果と巡回時間は配備後に統括が確認する。
+
+## Codex 完了時刻の修正
+
+### レビュー記録
+docs/specs/codex-send/report.md の仕様合格 a56c94930efdfef781605419ef90ae709649e184 を確認。git diff --name-only a56c949 HEAD -- docs/specs/codex-send で開始時の差分は report.md のみ。今回の対象は R2/AC2。統括指定の GPT-6.3 Astra / medium で実施。最終品質ゲートは統括へ引き継ぐ。
+
+### 実装と検証
+- chemitaro/ck-codex-clock、開始 7d30f979c4dad6e751c76bfb68f34db1225a4ece、変更 e8b1100b11351f631ca3bebe5c4037e0e6dd6e11。git-autocommit で keeper.py と test_codex_send.py のみコミット。
+- 実機の journal_items.turn_completed_at は REAL。現世代の可視 root turn を sequence 降順に見た直近40会話の最新値は整数値の float 34件、値なし6件。修正前の history は型を int に限定して全40件で latest が空。合成 DB の無型列は通常 int を返すため、従来試験では検出できなかった。型だけを REAL に変えると再現した。
+- 巡回と送信直前に共用する history の Codex 判定で整数値の float も許容。丸めず、端数、欠落、未来、同着などは引き続き保留。仕様変更不要。
+- python3 -B -m unittest test_codex_send.Patrol.test_real_completion_clock は修正前に (window_ms, c, window_in_range) が (None, None, False) で失敗。修正後は完了から約20分と判定し fake CLI で1件送信成功。python3 -B -m unittest test_codex_send.Window は端数の保留を含め3件成功。
+- python3 -B -m unittest discover -s . -p 'test_*.py' は開始時296件、修正後298件成功。git diff --check 7d30f97 HEAD は終了値0、git status --short は空。
+
+### 実機での読み取り専用確認
+worktree 直下で下記を実行。keeper.readonly は mode=ro。取得の有無だけを集計する。修正後は40件中34件で latest あり、6件でなし。標本は最終活動順で、実際の状態を done に限定していない。Chat の状態は仮置き。実台帳、rollout、実送信、運用環境への反映は確認対象外。
+
+```sh
+python3 -B - <<'PY'
+import keeper as k
+from collections import Counter
+db=k.readonly(k.Path.home()/'Library/Application Support/Orca/agent-session-domain.db')
+db.execute('begin')
+log=k.ledger(':memory:')
+now=k.wall_ms()
+keys=db.execute("""select session_id,epoch from agent_session_records join journal_chat_state using(session_id)
+where json_extract(record_json,'$.provider')='codex' order by last_activity_at desc limit 40""").fetchall()
+counts=Counter()
+for sid,epoch in keys:
+    chat=k.Chat(sid,'done',0)
+    k.history(log,db,sid,epoch,now,chat,'codex')
+    counts[chat.latest is not None]+=1
+print(len(keys),counts)
+print([r[1:3] for r in db.execute('pragma table_info(journal_items)') if r[1]=='turn_completed_at'])
+obs=Counter()
+for key in keys:
+    row=db.execute("""select turn_completed_at from journal_items where session_id=? and epoch=? and root=1 and hidden=0 and kind='turn' order by sequence desc limit 1""",key).fetchone()
+    end=row and row[0]
+    obs[type(end).__name__,bool(end and 0<end<=now and int(end)==end)]+=1
+print(obs)
+PY
+```
+
+### 最終品質ゲート
+
+- standard、合格コミットは e8b1100b11351f631ca3bebe5c4037e0e6dd6e11。仕様3文書は合格時と同一。初回に Claude Opus 5.5 / medium が機能の正しさ、要件の充足、テストの妥当性を確認。終了0、P0〜P3 は各0件。
+- 追加の Gemini 4 Neon は UI_CONTRACT_MISMATCH で送信前に終了20。共有キューでも未送信を確認し、再送していない。
+- 合格コミットで `python3 -B -m unittest discover -s . -p 'test_*.py'` と `git diff --check 7d30f979c4dad6e751c76bfb68f34db1225a4ece HEAD` はともに終了0。実運用での最初の起こしはマージ後に統括が確認する。
