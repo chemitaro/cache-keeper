@@ -456,6 +456,7 @@ class Patrol(TickFixture):
                 "--config", str(config)]
         due = NOW - NOW % 300000
         self.agent["updatedAt"] = due - 55 * 60000
+        self.turn("codex-window", due - 20 * 60000)
 
         def command(args, **kwargs):
             data = self.cli(*args[1:-3])

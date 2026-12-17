@@ -451,7 +451,8 @@ class Tick(TickFixture):
         self.tick(send=True, owner_log_ready=True)
         self.agent["agent"] = "codex"
         self.tick(send=True, owner_log_ready=True, verified=["codex"])
-        self.assertEqual(self.observations()[-1]["action"], "wake")
+        self.assertEqual(self.observations()[-1]["action"], "cold")
+        self.assertFalse(self.rows("attempts"))
         self.agent["agent"] = "antigravity"
         self.tick(send=True, owner_log_ready=True, verified=["antigravity"])
         self.agent["agent"] = "claude"
@@ -1092,6 +1093,7 @@ class DailyLimit(TickFixture):
         self.assertEqual([r.pop("quota_day") for r in rows], [23148] * 23)
         for name in ("cost_ms", "cost_anchor", "cost_done_ms"):
             self.assertEqual([r.pop(name) for r in rows], [None] * 23)
+        self.assertEqual([r.pop("provider") for r in rows], ["claude"] * 23)
         self.assertEqual(rows, before)
         with sqlite3.connect(self.path) as db:
             db.execute("""insert into attempts(session_id,epoch,updated_ms,result)
@@ -1225,7 +1227,8 @@ class DailyLimit(TickFixture):
         for provider in ("codex", "antigravity"):
             self.agent["agent"] = provider
             self.assertEqual(self.tick(**ENABLED), 0)
-            self.assertEqual(self.rows()[-1]["reason"], "recent")
+            self.assertEqual(self.rows()[-1]["reason"],
+                             "outside_window" if provider == "codex" else "recent")
         self.agent["agent"] = "claude"
         with sqlite3.connect(self.path) as db:
             db.execute("update attempts set epoch=?, result='unknown', request='req' "
