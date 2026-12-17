@@ -2506,26 +2506,45 @@ def codex_anchor(db, files, sid, epoch, latest, now):
     return uid, turn, stamp, requests[-1], series.source
 
 
+def confirm_absence(series, timeline, users, inputs, index, a):
+    # A later, independently accounted turn is compatible with non-delivery.
+    uid, anchor, _, _, _ = series.read(a["cost_anchor"])
+    events = series.files.read(uid, series.now)[1]
+    order = list(events)
+    following = order[order.index(anchor)+1:]
+    if len(following) != len(timeline)-index-1 or inputs and inputs[-1] > timeline[-1][3]:
+        raise Incomplete
+    for expected, row in zip(following, timeline[index+1:]):
+        item = row[0]
+        dedicated_turn(timeline, users, inputs, item)
+        thread, turn, _, start, _ = series.read(item)
+        if uid != thread or expected != turn or start <= a["cost_done_ms"]:
+            raise Incomplete
+
+
 def codex_delivery(db, directory, a, now, files=None):
     series = CodexSeries(db, files or CodexFiles(directory), (a["session_id"], a["epoch"]), now)
     timeline, users, inputs, wakes, absent, marks = deliveries(
         *series.journal, [a], a["cost_ms"]+1, now)
     uid, anchor, _, _, _ = series.read(a["cost_anchor"])
     if absent:
-        index, _ = absent[0]
-        events = series.files.read(uid, now)[1]
-        if index != len(timeline)-1 or next(reversed(events)) != anchor or any(
-                seq > timeline[index][3] for seq in inputs):
-            raise Incomplete
+        confirm_absence(series, timeline, users, inputs, absent[0][0], a)
         requests = ()
     else:
         tid, = wakes
         dedicated_turn(timeline, users, inputs, tid)
         thread, turn_id, _, start, requests = series.read(tid)
         order = list(series.files.read(uid, now)[1])
-        if (thread != uid or start < wakes[tid][1] or order.index(turn_id) <= order.index(anchor)
-                or a["result"] == "sent" and order.index(turn_id) != order.index(anchor)+1):
+        if thread != uid or start < wakes[tid][1]:
             raise ValueError
+        expected = order[order.index(anchor):order.index(turn_id)+1]
+        ids = [row[0] for row in timeline]
+        observed = ids[ids.index(a["cost_anchor"]):ids.index(tid)+1]
+        if len(expected) != len(observed):
+            raise Incomplete
+        for item, event in zip(observed, expected):
+            if series.read(item)[:2] != (uid, event):
+                raise ValueError
     series.verify()
     return requests
 
@@ -2689,10 +2708,7 @@ def measure_codex_group(series, rows, end, now):
             raise Incomplete
     for index, a in absent:
         if in_week(a, end):
-            uid, turn, _, _, _ = series.read(a["cost_anchor"])
-            if (index != len(timeline)-1 or next(reversed(series.files.read(uid, now)[1])) != turn
-                    or inputs and inputs[-1] > timeline[index][3]):
-                raise Incomplete
+            confirm_absence(series, timeline, users, inputs, index, a)
             result["undelivered"] += 1
     series.verify()
     return result, tokens

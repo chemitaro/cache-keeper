@@ -128,6 +128,24 @@ class Evidence(EvidenceFixture):
         with self.assertRaises(k.Incomplete):
             k.codex_delivery(self.db, self.root, a, NOW+200)
 
+    def test_unrelated_later_use_does_not_erase_absence(self):
+        self.user("q", NOW)
+        a = self.attempt("failed")
+        self.add_turn("u", NOW+1000, [8000])
+        self.assertEqual(k.codex_delivery(self.db, self.root, a, NOW+1200), ())
+        with self.db:
+            self.db.execute("update journal_submission_attempts set queued=1")
+        with self.assertRaises(k.Incomplete):
+            k.codex_delivery(self.db, self.root, a, NOW+1200)
+
+    def test_race_does_not_skip_an_unmapped_interval(self):
+        self.add_turn("orphan", NOW-1000, [5000])
+        with self.db:
+            self.db.execute("delete from journal_items where item_id like '%orphan'")
+        self.add_turn("q", NOW, [9000])
+        with self.assertRaises((ValueError, k.Incomplete)):
+            k.codex_delivery(self.db, self.root, self.attempt("race"), NOW+200)
+
     def test_append_during_read(self):
         self.add_turn("q", NOW, [9000])
         a = self.attempt()
@@ -252,6 +270,15 @@ class Weekly(EvidenceFixture):
         self.assertEqual(self.command("--resume-cost", date, "--cost-provider", "codex")[0], 0)
         self.assertIsNone(k.cost_hold(self.log, self.now, "codex"))
         self.assertEqual(k.cost_hold(self.log, self.now), "cost_over")
+
+    def test_undelivered_before_next_use_is_equal(self):
+        self.user("q", NOW)
+        self.book(self.attempt("failed"))
+        self.add_turn("u", NOW+1000, [8000])
+        code, report = self.command()
+        data = report["codex"]
+        self.assertEqual((code, data["status"], data["undelivered"], data["manual"]),
+                         (0, "equal", 1, True))
 
     def test_deadline_and_two_unknown_weeks(self):
         a = self.attempt("unknown")
