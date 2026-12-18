@@ -1804,3 +1804,226 @@ class Distribution(unittest.TestCase):
             'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND',
         ):
             self.assertIn(phrase, text)
+
+
+OLD_MARK = """
+    SELECT json_extract(payload_json,'$.observedAt')
+    FROM journal_items WHERE session_id=? AND epoch=? AND hidden=0 AND root=1
+      AND kind='status' AND json_extract(payload_json,'$.body.compaction') IS NOT NULL
+    ORDER BY sequence DESC LIMIT 1"""
+
+
+class MarkQueries:
+    """Record the end of history, optionally answering from the original query."""
+
+    def __init__(self, db, original):
+        self.db = db
+        self.original = original
+        self.queries = []
+
+    def execute(self, sql, args=()):
+        if self.queries or "$.body.compaction" in sql:
+            self.queries.append((sql, args))
+            if self.original:
+                cursor = self.db.execute(OLD_MARK, args)
+                if "group by" in sql.lower():
+                    # Adapt only the row shape, including a present but NULL time.
+                    row = cursor.fetchone()
+                    if row is None:
+                        return self.db.execute("select 1, 1, null where 0")
+                    return self.db.execute("select 1, 1, ?", row)
+                return cursor
+        return self.db.execute(sql, args)
+
+
+def mark_payload(at):
+    return json.dumps({"observedAt": at, "body": {"compaction": {}}})
+
+
+class MarkQuery(TickFixture):
+    def setUp(self):
+        super().setUp()
+        self.log = k.ledger(":memory:")
+        self.addCleanup(self.log.close)
+        self.db.executescript("""
+            alter table journal_items add column sequence_index;
+            alter table journal_items add column ordinal;
+        """)
+
+    def indexes(self):
+        self.db.executescript("""
+            create index position on journal_items
+                (session_id, epoch, sequence, sequence_index, ordinal) where hidden=0;
+            create index category on journal_items
+                (session_id, epoch, kind, ordinal) where hidden=0;
+        """)
+
+    def status(self, seq, payload, secondary=0, ordinal=0, *,
+               sid=SID, epoch=EPOCH, hidden=0, root=1, kind="status"):
+        self.db.execute("""insert into journal_items
+            (session_id, epoch, kind, root, hidden, payload_json, sequence, sequence_index, ordinal)
+            values (?,?,?,?,?,?,?,?,?)""",
+            (sid, epoch, kind, root, hidden, payload, seq, secondary, ordinal))
+
+    def observe(self, source, provider="claude"):
+        chat = k.Chat(SID, "done", 55)
+        try:
+            result = k.history(self.log, source, SID, EPOCH, NOW, chat, provider)
+        except sqlite3.Error as error:
+            if not source.queries:
+                raise
+            result = (type(error), getattr(error, "sqlite_errorcode", None))
+        return (result, type(result), chat, type(chat.mark_ms), type(chat.completed),
+                type(chat.work), type(chat.latest[1]) if chat.latest else None)
+
+    def compare(self, provider="claude", early=False):
+        old = MarkQueries(self.db, True)
+        current = MarkQueries(self.db, False)
+        expected = self.observe(old, provider)
+        self.assertEqual(self.observe(current, provider), expected)
+        for source in (old, current):
+            self.assertEqual(bool(source.queries), not early)
+            for _, args in source.queries:
+                self.assertEqual(args, (SID, EPOCH))
+        return expected[0]
+
+    def test_mark_selection(self):
+        valid = mark_payload(UPDATED + 1)
+        for indexed in (False, True):
+            if indexed:
+                self.indexes()
+            for excluded in (dict(sid="other"), dict(epoch="other"), dict(hidden=1),
+                             dict(root=0), dict(kind="message")):
+                self.status(8, valid, **excluded)
+                self.status(9, "{", **excluded)
+            self.compare()
+            for payload in [
+                "{}", '{"body":{"compaction":{}}}',
+                *(json.dumps(dict(body=dict(compaction=value), observedAt=NOW))
+                  for value in (None, False, 0, {})),
+                *(mark_payload(at) for at in (None, "1", 1, UPDATED + 0.5, 0, -1,
+                                              UPDATED - 1, UPDATED, UPDATED + 1, NOW, NOW + 1)),
+            ]:
+                with self.subTest(indexed=indexed, payload=payload):
+                    self.status(2, payload)
+                    self.compare()
+                    self.db.execute("delete from journal_items where sequence=2")
+            self.db.execute("delete from journal_items where kind!='turn'")
+
+    def test_ties_and_damage(self):
+        a, b, invalid = map(mark_payload, (NOW, UPDATED - 1, -1))
+        for indexed in (False, True):
+            if indexed:
+                self.indexes()
+            for rows in [
+                [(1, a), (2, b)], [(1, a), (2, invalid)],
+                [(2, a, 0, 0), (2, b, 1, 1)], [(2, a, 1, 0), (2, b, 0, 1)], [(2, invalid, 0, 1), (2, a, 1, 0)],
+                [(1, a), (1, b), (2, invalid)], [(None, a)], [(None, a), (None, b)],
+                [(None, a), (0, b)], [(1, "{"), (2, a)], [(1, a), (2, "{")],
+                [(1, "{")], [(1, "{"), (2, a), (2, b)], [(1, None), (2, a)],
+                [(1, None)], [(1, a), (2, None)],
+            ]:
+                with self.subTest(indexed=indexed, rows=rows):
+                    for row in rows:
+                        self.status(*row)
+                    result = self.compare()
+                    if rows == [(1, "{")]:
+                        self.assertIs(result[0], sqlite3.OperationalError)
+                    if indexed and sqlite3.sqlite_version == "3.46.0" and rows == [(1, "{"), (2, a)]:
+                        self.assertEqual(result, UPDATED)
+                    self.db.execute("delete from journal_items where kind='status'")
+
+    def test_providers_and_missing_completion(self):
+        for indexed in (False, True):
+            if indexed:
+                self.indexes()
+            self.db.execute("update journal_items set turn_completed_at=?", (float(UPDATED),))
+            self.status(1, mark_payload(NOW))
+            for provider in ("claude", "codex", "antigravity"):
+                self.compare(provider)
+            self.db.execute("update journal_items set turn_completed_at=null")
+            self.compare("codex", early=True)
+            self.compare()
+            self.db.execute("delete from journal_items where kind='status'")
+            self.compare()
+
+    def patrol(self, case, original):
+        self.state = self.root / f"{case}-{original}"
+        with self.db:
+            self.db.execute("delete from journal_items where kind='status'")
+            if case == "initial":
+                self.status(1, mark_payload(NOW))
+        lists = deliveries = 0
+
+        def cli(*args):
+            nonlocal lists, deliveries
+            if args == ("agent", "list"):
+                lists += 1
+                if lists == 2 and case in ("added", "damaged"):
+                    with self.db:
+                        self.status(2, "{" if case == "damaged" else mark_payload(NOW))
+            if args[:2] == ("agent", "send"):
+                deliveries += 1
+                return {}
+            return self.cli(*args)
+
+        history = k.history
+
+        def inspect(log, db, *args):
+            return history(log, MarkQueries(db, original), *args)
+
+        with patch.object(k, "history", inspect):
+            code = k.tick(self.root, self.state, ENABLED, cli, lambda: NOW)
+        record = self.observations()[-1]
+        return code, record, len(self.rows("attempts")), len(self.rows("window_attempts")), deliveries
+
+    def test_patrol_and_recheck(self):
+        self.indexes()
+        for case in ("send", "initial", "added", "damaged"):
+            with self.subTest(case=case):
+                expected = self.patrol(case, True)
+                self.assertEqual(self.patrol(case, False), expected)
+                _, record, attempts, windows, deliveries = expected
+                count = int(case == "send")
+                self.assertEqual((attempts, windows, deliveries), (count, count, count))
+                if case == "added":
+                    self.assertEqual(record["reason"], "role_changed")
+                if case == "damaged":
+                    self.assertEqual(record["result"], "unknown")
+
+    def test_mark_query_work(self):
+        self.db.execute("delete from journal_items")
+        self.indexes()
+        for kind, size in (("message", 10000), ("status", 10)):
+            for i in range(size):
+                self.status(i, "{}", 0, i, kind=kind)
+        current = MarkQueries(self.db, False)
+        self.assertEqual(self.observe(current), self.observe(MarkQueries(self.db, True)))
+        self.assertTrue(current.queries)
+
+        def measure(queries):
+            plans = []
+            notifications = 0
+
+            def progress():
+                nonlocal notifications
+                notifications += 1
+                return 0
+
+            for sql, args in queries:
+                self.assertEqual(args, (SID, EPOCH))
+                plans.extend(row[3] for row in self.db.execute("explain query plan " + sql, args))
+            self.db.set_progress_handler(progress, 100)
+            try:
+                for sql, args in queries:
+                    self.assertEqual(self.db.execute(sql, args).fetchall(), [])
+            finally:
+                self.db.set_progress_handler(None, 0)
+            return plans, notifications
+
+        old = measure([(OLD_MARK, (SID, EPOCH))])
+        new = measure(current.queries)
+        print("SQLite", sqlite3.sqlite_version, "original", old, "current", new)
+        if sqlite3.sqlite_version == "3.46.0":
+            self.assertLess(new[1], old[1])
+            self.assertTrue(any("kind=?" in detail.lower().replace(" ", "") for detail in new[0]))
