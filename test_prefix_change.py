@@ -385,6 +385,83 @@ class Settings(PrefixFixture):
         self.file.write_text(data)
         os.utime(self.file, ns=(ns, ns))
 
+    def test_hook_edits_at_four_positions(self):
+        for base in (self.claude, self.work / ".claude"):
+            base.mkdir(exist_ok=True)
+            for name in ("settings.json", "settings.local.json"):
+                self.file = base / name
+                with self.subTest(path=self.file.relative_to(self.root)):
+                    self.cache.clear()
+                    self.save('{}')
+                    self.assertIsNone(self.inspect_settings())
+                    command = {"type": "command", "command": "echo example", "async": True}
+                    data = {"hooks": {"UserPromptSubmit": [{"hooks": [command]}]}}
+                    self.save(json.dumps(data), START + 1)
+                    self.assertIsNone(self.inspect_settings())
+                    del command["async"]
+                    self.save(json.dumps(data), START + 2)
+                    self.assertIsNone(self.inspect_settings())
+                    self.save('{}', START + 3)
+                    self.assertIsNone(self.inspect_settings())
+                    data = {"hooks": False, "spinnerTipsEnabled": True}
+                    self.save(json.dumps(data), START + 4)
+                    self.assertIsNone(self.inspect_settings())
+                self.file.unlink()
+
+    def test_hook_edits_preserve_permission_changes_at_four_positions(self):
+        for base in (self.claude, self.work / ".claude"):
+            base.mkdir(exist_ok=True)
+            for name in ("settings.json", "settings.local.json"):
+                self.file = base / name
+                with self.subTest(path=self.file.relative_to(self.root)):
+                    self.cache.clear()
+                    self.save('{"permissions":{"deny":[]}}')
+                    self.assertIsNone(self.inspect_settings())
+                    self.save('{"permissions":{"deny":["Read"]},"hooks":{}}', START + 1)
+                    self.assertEqual(self.inspect_settings(), "prefix_changed")
+                    self.save('{"permissions":{"deny":["Read"]}}', START + 2)
+                    self.assertEqual(self.inspect_settings(), "prefix_changed")
+                self.file.unlink()
+
+    def test_hook_edits_do_not_hide_other_differences(self):
+        for extra in ({"x": {"hooks": {}}}, {"Hooks": {}}, {"spinnerTipsEnabled": 1}):
+            with self.subTest(extra=extra):
+                self.cache.clear()
+                self.save('{"x":{}}' if "x" in extra else '{}')
+                self.assertIsNone(self.inspect_settings())
+                self.save(json.dumps(dict(extra, hooks={})), START + 1)
+                self.assertEqual(self.inspect_settings(), "prefix_changed")
+
+    def test_hooks_do_not_hide_another_file_change(self):
+        other = self.claude / "settings.local.json"
+        self.save('{}')
+        other.write_text('{}')
+        os.utime(other, ns=(START, START))
+        self.assertIsNone(self.inspect_settings())
+        self.save('{"hooks":{}}', START + 1)
+        other.write_text('{"tools":[]}')
+        os.utime(other, ns=(START + 1, START + 1))
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+
+    def test_hooks_still_require_valid_json(self):
+        for value in ('{"a":1,"a":2}', 'NaN', 'Infinity'):
+            with self.subTest(value=value):
+                self.cache.clear()
+                self.save('{}')
+                self.assertIsNone(self.inspect_settings())
+                self.save('{"hooks":' + value + '}', START + 1)
+                self.assertEqual(self.inspect_settings(), "prefix_unknown")
+
+    def test_hooks_only_first_seen(self):
+        self.save('{"hooks":{}}', START + 1)
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+
+    def test_hooks_only_file_removed(self):
+        self.save('{"hooks":{}}')
+        self.assertIsNone(self.inspect_settings())
+        self.file.unlink()
+        self.assertEqual(self.inspect_settings(), "prefix_changed")
+
     def test_four_positions_and_sticky_changes(self):
         for base in (self.claude, self.work / ".claude"):
             base.mkdir(exist_ok=True)
@@ -853,16 +930,56 @@ class Patrol(PrefixFixture):
             self.assertEqual(self.tick(**options), 0)
             self.held("prefix_unknown")
 
-    def recheck(self, change):
+    def recheck(self, change, *, allow_send=False):
         self.calls.clear()
 
         def cli(*args):
             if args == ("agent", "list") and args in self.calls:
                 change()
+            if allow_send:
+                return self.submit(*args)
             return TickFixture.cli(self, *args)
 
         self.cli = cli
         self.assertEqual(self.tick(**ENABLED), 0)
+
+    def test_hooks_when_recheck_disabled(self):
+        path = self.claude / "settings.json"
+        path.write_text('{}')
+        os.utime(path, ns=(START, START))
+        self.assertEqual(self.tick(prefix_recheck=False), 0)
+        self.assertEqual(self.rows()[-1]["action"], "wake")
+        path.write_text('{"hooks":{}}')
+        os.utime(path, ns=(START + 1, START + 1))
+        self.assertEqual(self.tick(prefix_recheck=False), 0)
+        self.held()
+
+    def test_hooks_before_reservation(self):
+        path = self.claude / "settings.json"
+        for permissions in (True, False):
+            with self.subTest(permissions=permissions), patch.object(
+                self, "state", self.root / f"late-hooks-{permissions}"
+            ):
+                path.write_text('{}')
+                os.utime(path, ns=(START, START))
+
+                def update():
+                    data = {"hooks": {}}
+                    if permissions:
+                        data["permissions"] = {"deny": ["Read"]}
+                    path.write_text(json.dumps(data))
+                    os.utime(path, ns=(START + 1, START + 1))
+
+                self.recheck(update, allow_send=True)
+                self.assertEqual(self.calls.count(("agent", "list")), 2)
+                if permissions:
+                    self.held()
+                else:
+                    for row in (self.observations()[-1], self.rows()[-1]):
+                        self.assertEqual((row["action"], row["result"]), ("wake", "sent"))
+                    self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), 1)
+                    for table in ("attempts", "window_attempts", "sends"):
+                        self.assertEqual(len(self.rows(table)), 1)
 
     def test_late_change_and_missing(self):
         settings = self.claude / "settings.json"
