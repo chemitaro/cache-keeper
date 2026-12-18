@@ -196,14 +196,36 @@ def history(log, db, sid, epoch, now, chat, provider="claude"):
             work_ms = completed
             chat.work = (now - completed) / MINUTE
             break
-    mark = db.execute(
+    # Unary + lets SQLite filter by kind instead of walking every position.
+    candidate = db.execute(
         """
-        SELECT json_extract(payload_json,'$.observedAt')
+        SELECT count(*), min(CASE WHEN json_valid(payload_json) THEN 1 ELSE 0 END),
+               CASE WHEN count(*)=1 AND min(CASE WHEN json_valid(payload_json) THEN 1 ELSE 0 END)=1
+                    THEN json_extract(payload_json,'$.observedAt') END
         FROM journal_items WHERE session_id=? AND epoch=? AND hidden=0 AND root=1
-          AND kind='status' AND json_extract(payload_json,'$.body.compaction') IS NOT NULL
-        ORDER BY sequence DESC LIMIT 1""",
+          AND kind='status'
+          AND CASE WHEN json_valid(payload_json)
+                   THEN json_extract(payload_json,'$.body.compaction') IS NOT NULL
+                   ELSE 1 END
+        GROUP BY +sequence
+        ORDER BY min(CASE WHEN json_valid(payload_json) THEN 1 ELSE 0 END), +sequence DESC
+        LIMIT 1""",
         (sid, epoch),
     ).fetchone()
+    if candidate is None:
+        mark = None
+    elif candidate[0] == 1 and candidate[1]:
+        mark = (candidate[2],)
+    else:
+        # Keep the original plan's tie winner and whether it reaches malformed JSON.
+        mark = db.execute(
+            """
+            SELECT json_extract(payload_json,'$.observedAt')
+            FROM journal_items WHERE session_id=? AND epoch=? AND hidden=0 AND root=1
+              AND kind='status' AND json_extract(payload_json,'$.body.compaction') IS NOT NULL
+            ORDER BY sequence DESC LIMIT 1""",
+            (sid, epoch),
+        ).fetchone()
     if not mark:
         chat.compacted = False if chat.completed is not None else None
     elif isinstance(mark[0], (int, float)) and 0 < mark[0] <= now:
