@@ -383,7 +383,10 @@ class Clock(unittest.TestCase):
 
 
 SECTIONS = ("history", "turns", "mark", "roles", "prefix", "codex_history",
-            "codex_recovery", "codex_anchor", "codex_resolve", "ledger_commit", "stage1_flush")
+            "codex_recovery", "codex_anchor", "codex_resolve", "ledger_commit", "stage1_flush",
+            "codex_candidate_owners", "codex_candidate_journal", "codex_candidate_paths", "codex_candidate_events",
+            "codex_pre_send_owners", "codex_pre_send_journal", "codex_pre_send_paths", "codex_pre_send_events",
+            "codex_resolve_owners", "codex_resolve_journal", "codex_resolve_paths", "codex_resolve_events")
 
 
 def expected_timing(cpu_ms, **values):
@@ -883,10 +886,13 @@ class Guide(unittest.TestCase):
             self.assertEqual(done.stdout, expected)
             path = folder / "schedule.sample.jsonl"
             sample = path.read_text().splitlines()
-            for limit in (4, 2):
+            for versions in ("OOOO", "NNNN", "ON"):
                 upgraded = sample.copy()
-                for index in (1, 3, 6, 9)[:limit]:
-                    upgraded[index] = json.dumps(dict(json.loads(sample[index]), timing=expected_timing(5)))
+                for index, version in zip((1, 3, 6, 9), versions):
+                    timing = expected_timing(5)
+                    if version == "O":
+                        timing = {key: timing[key] for key in ("cpu_ms", *SECTIONS[:11])}
+                    upgraded[index] = json.dumps(dict(json.loads(sample[index]), timing=timing))
                 path.write_text("\n".join(upgraded) + "\n")
                 result = evaluate(stage1, path)
                 self.assertEqual(result.returncode, 0, result.stderr)
