@@ -94,12 +94,14 @@ def checked_ns(value, start=0):
 
 
 @contextmanager
-def measured(name):
+def measured(name, part=None):
     timing = _patrol.get()
-    if timing is None or not timing.active:
+    if name is None or timing is None or not timing.active:
         yield
         return
     try:
+        if part is not None:
+            name = getattr(name, part)
         start = checked_ns(_section_ns())
     except Exception:
         timing.active = False
@@ -1046,7 +1048,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                     hold = codex_hold(log) or hold
                     if not hold and budget:
                         try:
-                            proof = codex_anchor(db, files, sid, epoch, chat.latest, now), now
+                            proof = codex_anchor(db, files, sid, epoch, chat.latest, now,
+                                                 sections=CANDIDATE), now
                         except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
                             hold = "codex_evidence"
                 if hold:
@@ -1473,7 +1476,7 @@ def send(
     if codex:
         try:
             previous_proof, judged = previous_proof
-            if codex_anchor(db, files, sid, epoch, previous, clock()) != previous_proof:
+            if codex_anchor(db, files, sid, epoch, previous, clock(), sections=PRE_SEND) != previous_proof:
                 return "codex_evidence"
         except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
             return "codex_evidence"
@@ -1749,9 +1752,26 @@ def absolute_path(value):
     return path
 
 
+class CodexSections(NamedTuple):
+    owners: str
+    journal: str
+    paths: str
+    events: str
+
+
+def codex_sections(stage):
+    return CodexSections(*(f"codex_{stage}_{part}" for part in CodexSections._fields))
+
+
+CANDIDATE = codex_sections("candidate")
+PRE_SEND = codex_sections("pre_send")
+RESOLVE = codex_sections("resolve")
+
+
 class PatrolTiming:
     sections = ("history", "turns", "mark", "roles", "prefix", "codex_history",
-                "codex_recovery", "codex_anchor", "codex_resolve", "ledger_commit", "stage1_flush")
+                "codex_recovery", "codex_anchor", "codex_resolve", "ledger_commit", "stage1_flush",
+                *CANDIDATE, *PRE_SEND, *RESOLVE)
 
     def __init__(self):
         self.cpu_start = checked_ns(time.process_time_ns())
@@ -2511,14 +2531,15 @@ class CodexFiles:
         self.paths = None
         self.loaded = {}
 
-    def read(self, uid, now):
+    def read(self, uid, now, *, sections=None):
         if self.paths is None:
             root = self.directory / "sessions"
             if not stat.S_ISDIR(root.lstat().st_mode):
                 raise ValueError
             self.paths = defaultdict(list)
-            for thread, path in rollouts(root):
-                self.paths[thread].append(path)
+            with measured(sections, "paths"):
+                for thread, path in rollouts(root):
+                    self.paths[thread].append(path)
         if not self.paths[uid]:
             raise Incomplete
         path, = self.paths[uid]
@@ -2529,7 +2550,8 @@ class CodexFiles:
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
                 if fingerprint(before) != fingerprint(os.fstat(stream.fileno())):
                     raise BlockingIOError
-                events = codex_events(stream, now)
+                with measured(sections, "events"):
+                    events = codex_events(stream, now)
             self.loaded[uid] = fingerprint(before), events
         stamp, events = self.loaded[uid]
         if fingerprint(path.lstat()) != stamp:
@@ -2538,9 +2560,11 @@ class CodexFiles:
 
 
 class CodexSeries:
-    def __init__(self, db, files, key, now):
+    def __init__(self, db, files, key, now, *, sections=None):
         self.db, self.files, self.key, self.now = db, files, key, now
-        self.source = codex_journal(db, key)
+        self.sections = sections
+        with measured(sections, "journal"):
+            self.source = codex_journal(db, key)
         items, messages, submissions, receipts = self.source
         self.mapping = defaultdict(set)
         self.provider = {}
@@ -2567,21 +2591,25 @@ class CodexSeries:
                 or any(other != item and (uid, turn) in pairs for other, pairs in self.mapping.items())):
             raise ValueError
         self.threads.add(uid)
-        stamp, events = self.files.read(uid, self.now)
+        stamp, events = self.files.read(uid, self.now, sections=self.sections)
         start, end, requests = events[turn]
         if not done or not end <= done <= self.now:
             raise Incomplete
         return uid, turn, stamp, start, requests
 
     def verify(self):
-        if self.source != codex_journal(self.db, self.key):
+        with measured(self.sections, "journal"):
+            source = codex_journal(self.db, self.key)
+        if self.source != source:
             raise BlockingIOError
         for uid in self.threads:
-            owners = self.db.execute("""select distinct session_id,epoch from journal_items
+            with measured(self.sections, "owners"):
+                owners = self.db.execute("""select distinct session_id,epoch from journal_items
                 where kind='message' and root=1 and hidden=0 and codex_thread_id=?""", (uid,))
-            if owners.fetchall() != [self.key]:
+                rows = owners.fetchall()
+            if rows != [self.key]:
                 raise ValueError
-            self.files.read(uid, self.now)
+            self.files.read(uid, self.now, sections=self.sections)
 
 
 @measured("codex_recovery")
@@ -2620,12 +2648,12 @@ def dedicated_turn(timeline, users, inputs, tid):
 
 
 @measured("codex_anchor")
-def codex_anchor(db, files, sid, epoch, latest, now):
-    series = CodexSeries(db, files, (sid, epoch), now)
+def codex_anchor(db, files, sid, epoch, latest, now, *, sections=None):
+    series = CodexSeries(db, files, (sid, epoch), now, sections=sections)
     item, completed = latest
     uid, turn, stamp, _, requests = series.read(item)
     if (series.provider[item][1] != completed
-            or next(reversed(files.read(uid, now)[1])) != turn):
+            or next(reversed(files.read(uid, now, sections=sections)[1])) != turn):
         raise ValueError
     series.verify()
     return uid, turn, stamp, requests[-1], series.source
@@ -2634,7 +2662,7 @@ def codex_anchor(db, files, sid, epoch, latest, now):
 def confirm_absence(series, timeline, users, inputs, index, a):
     # A later, independently accounted turn is compatible with non-delivery.
     uid, anchor, _, _, _ = series.read(a["cost_anchor"])
-    events = series.files.read(uid, series.now)[1]
+    events = series.files.read(uid, series.now, sections=series.sections)[1]
     order = list(events)
     following = order[order.index(anchor)+1:]
     if len(following) != len(timeline)-index-1 or inputs and inputs[-1] > timeline[-1][3]:
@@ -2647,8 +2675,9 @@ def confirm_absence(series, timeline, users, inputs, index, a):
             raise Incomplete
 
 
-def codex_delivery(db, directory, a, now, files=None):
-    series = CodexSeries(db, files or CodexFiles(directory), (a["session_id"], a["epoch"]), now)
+def codex_delivery(db, directory, a, now, files=None, *, sections=None):
+    series = CodexSeries(db, files or CodexFiles(directory), (a["session_id"], a["epoch"]), now,
+                         sections=sections)
     timeline, users, inputs, wakes, absent, marks = deliveries(
         *series.journal, [a], a["cost_ms"]+1, now)
     uid, anchor, _, _, _ = series.read(a["cost_anchor"])
@@ -2659,7 +2688,7 @@ def codex_delivery(db, directory, a, now, files=None):
         tid, = wakes
         dedicated_turn(timeline, users, inputs, tid)
         thread, turn_id, _, start, requests = series.read(tid)
-        order = list(series.files.read(uid, now)[1])
+        order = list(series.files.read(uid, now, sections=sections)[1])
         if thread != uid or start < wakes[tid][1]:
             raise ValueError
         expected = order[order.index(anchor):order.index(turn_id)+1]
@@ -2700,7 +2729,7 @@ def resolve_codex(log, db, directory, now, files=None):
     try:
         if a["result"] not in ("sent", "failed", "race"):
             raise Incomplete
-        requests = codex_delivery(db, directory, a, now, files)
+        requests = codex_delivery(db, directory, a, now, files, sections=RESOLVE)
         state = "undelivered"
         if requests:
             first = requests[0]

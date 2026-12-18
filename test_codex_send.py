@@ -383,17 +383,24 @@ class Patrol(EvidenceFixture):
             self.assertEqual(events[-1]["exit_code"], 0)
             self.assertEqual([row["result"] for row in self.rows("attempts")], ["sent"])
             timing = events[-1]["timing"]
-            for key in ("codex_history", "codex_recovery", "codex_anchor", "turns", "mark", "roles"):
+            for stage, counts in (("candidate", (1, 2, 1, 1)), ("pre_send", (1, 2, 0, 0)),
+                                  ("resolve", (1, 2, 0, 1))):
+                for part, count in zip(("owners", "journal", "paths", "events"), counts):
+                    key = f"codex_{stage}_{part}"
+                    self.assertEqual(timing[key], dict(count=count, total_ms=count, max_ms=int(count > 0)), key)
+            self.assertEqual(timing["codex_anchor"], dict(count=2, total_ms=18, max_ms=11))
+            for key in ("codex_history", "codex_recovery", "turns", "mark", "roles"):
                 self.assertEqual(timing[key], dict(count=2, total_ms=2, max_ms=1), key)
             self.assertEqual(timing["history"], dict(count=2, total_ms=18, max_ms=9))
-            self.assertEqual(timing["codex_resolve"], dict(count=1, total_ms=3, max_ms=3))
+            self.assertEqual(timing["codex_resolve"], dict(count=1, total_ms=11, max_ms=11))
             self.assertEqual(timing["stage1_flush"], dict(count=1, total_ms=1, max_ms=1))
             self.assertEqual(timing["ledger_commit"], dict(count=7, total_ms=7, max_ms=1))
             self.assertEqual(timing["prefix"]["count"], 0)
             with sqlite3.connect(self.state / "keeper.sqlite3") as db:
                 db.execute("update codex_wakes set state='pending'")
             log.run(NOW, NOW)
-            self.assertEqual(events[-1]["timing"]["codex_resolve"]["count"], 1)
+            for part in ("resolve", "resolve_paths", "resolve_events", "resolve_owners"):
+                self.assertEqual(events[-1]["timing"]["codex_"+part]["count"], 1)
             self.assertEqual(len(self.rows("attempts")), 1)
             with self.db:
                 self.db.execute("delete from journal_items")
@@ -402,6 +409,157 @@ class Patrol(EvidenceFixture):
             self.assertEqual(timing["codex_history"]["count"], 1)
             for key in ("turns", "mark", "codex_recovery", "codex_anchor", "codex_resolve"):
                 self.assertEqual(timing[key]["count"], 0, key)
+
+    def scheduled_patrol(self, **changes):
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        log = k.ScheduleLog(SimpleNamespace(orca_cli="fake"), self.state, lambda: self.now)
+        with patch.object(k, "run_once", lambda *a, **kw: self.patrol(**changes)):
+            log.run(NOW, NOW)
+        finish = json.loads((self.state / "schedule.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((finish["event"], finish["exit_code"]), ("finish", 0))
+        for secret in ("SECRET", SID, THREAD, str(self.root), "journal_items"):
+            self.assertNotIn(secret, json.dumps(finish))
+        return finish
+
+    def test_candidate_boundaries_and_short_circuit(self):
+        ns = 0
+        failure = None
+        journal, rollouts, events = k.codex_journal, k.rollouts, k.codex_events
+
+        class Connection(sqlite3.Connection):
+            def execute(db, sql, *args):
+                nonlocal ns
+                if "select distinct session_id,epoch from journal_items" not in sql:
+                    return super().execute(sql, *args)
+                ns += 2_000_000
+                if failure == "execute":
+                    raise sqlite3.DatabaseError("SECRET")
+                cursor = super().execute(sql, *args)
+
+                def fetchall():
+                    nonlocal ns
+                    ns += 3_000_000
+                    if failure == "fetch":
+                        raise sqlite3.DatabaseError("SECRET")
+                    return cursor.fetchall()
+
+                return SimpleNamespace(fetchall=fetchall)
+
+        def scan(root, depth=0):
+            nonlocal ns
+            yield from rollouts(root, depth)
+            if depth == 0:
+                ns += 7_000_000
+                if failure == "scan":
+                    raise OSError("SECRET")
+
+        def parse(stream, now):
+            nonlocal ns
+            ns += 11_000_000
+            if failure == "parse":
+                stream.readline()
+                raise ValueError("SECRET")
+            return events(stream, now)
+
+        def query(db, key):
+            nonlocal ns
+            ns += next(delays)
+            return journal(db, key)
+
+        # Another owner makes the final comparison fail even when all reads succeed.
+        with self.db:
+            self.db.execute("""insert into journal_items values
+                ('other',?,'extra','message','assistant',1,0,null,'{}',1,null,null,?,?)""",
+                            (EPOCH, THREAD, "p"))
+        with patch.object(k, "readonly", lambda path: Connection(path.as_uri()+"?mode=ro", uri=True)), \
+                patch.object(k, "_section_ns", lambda: ns), patch.object(k, "rollouts", scan), \
+                patch.object(k, "codex_events", parse), patch.object(k, "codex_journal", query):
+            for failure, elapsed in (("scan", 0), ("parse", 0), ("execute", 2), ("fetch", 5), (None, 5)):
+                delays = iter((800_000, 700_000))
+                timing = self.scheduled_patrol()["timing"]
+                self.assertEqual(self.rows()[-1]["reason"], "codex_evidence")
+                self.assertFalse(self.rows("attempts"))
+                parsed = int(failure != "scan")
+                verified = int(elapsed > 0)
+                for part, count, total, longest in (
+                        ("paths", 1, 7, 7), ("events", parsed, 11*parsed, 11*parsed),
+                        ("journal", 1+verified, verified, 0),
+                        ("owners", verified, elapsed, elapsed)):
+                    self.assertEqual(timing["codex_candidate_"+part],
+                                     dict(count=count, total_ms=total, max_ms=longest), (failure, part))
+                    for stage in ("pre_send", "resolve"):
+                        self.assertEqual(timing[f"codex_{stage}_{part}"]["count"], 0)
+
+    def test_two_candidates_share_scan_and_parse_but_check_owners_twice(self):
+        self.agents.append(dict(self.agent, orcaSessionId="second"))
+        with self.db:
+            self.db.execute("insert into journal_chat_state values ('second',?)", (EPOCH,))
+            self.db.execute("""insert into journal_items select 'second',epoch,item_id,kind,
+                message_role,root,hidden,turn_completed_at,payload_json,sequence,provider_turn_id,
+                turn_item_id,codex_thread_id,codex_turn_id from journal_items""")
+        timing = self.scheduled_patrol()["timing"]
+        self.assertEqual([row["reason"] for row in self.rows()], ["codex_evidence"]*2)
+        self.assertFalse(self.rows("attempts"))
+        for part, count in (("owners", 2), ("journal", 4), ("paths", 1), ("events", 1)):
+            self.assertEqual(timing["codex_candidate_"+part]["count"], count)
+
+    def test_failed_measurement_preserves_send_and_pending_deadline(self):
+        add = k.PatrolTiming.add
+
+        def broken(timing, name, elapsed):
+            if name.endswith("_events"):
+                raise RuntimeError("SECRET")
+            add(timing, name, elapsed)
+
+        with patch.object(k.PatrolTiming, "add", broken):
+            self.assertNotIn("timing", self.scheduled_patrol())
+            self.assertEqual(self.rows("codex_wakes")[0]["state"], "hit")
+            with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+                db.execute("update codex_wakes set state='pending'")
+            with patch.object(k, "codex_events", side_effect=ValueError("SECRET")):
+                for minutes, state in ((1, "pending"), (10, "unknown")):
+                    self.now = NOW + minutes*k.MINUTE
+                    self.assertNotIn("timing", self.scheduled_patrol())
+                    self.assertEqual(self.rows("codex_wakes")[0]["state"], state)
+        self.assertIn("timing", self.scheduled_patrol())
+        self.assertEqual([row["result"] for row in self.rows("attempts")], ["sent"])
+        self.assertEqual(sum(call[:2] == ("agent", "send") for call in self.calls), 1)
+
+    def test_event_clock_failure_preserves_business_exception(self):
+        rollouts = k.rollouts
+        error = RuntimeError("SECRET")
+
+        def scan(root, depth=0):
+            nonlocal remaining
+            yield from rollouts(root, depth)
+            if not depth:
+                remaining = until_failure
+
+        def clock():
+            nonlocal remaining
+            remaining -= 1
+            if remaining == 0:
+                raise OSError("SECRET")
+            return 0
+
+        with patch.object(k, "rollouts", scan), patch.object(k, "_section_ns", clock):
+            # The paths end is followed by the events start and end.
+            for until_failure in (2, 3):
+                remaining = 0
+                with patch.object(k, "codex_events", side_effect=error):
+                    with self.assertRaises(RuntimeError) as raised:
+                        self.scheduled_patrol()
+                    self.assertIs(raised.exception, error)
+                    self.assertEqual(remaining, 0)
+                    line = (self.state / "schedule.jsonl").read_text().splitlines()[-1]
+                    self.assertEqual(json.loads(line)["event"], "start")
+                with patch.object(k, "codex_events", side_effect=ValueError("SECRET")):
+                    self.assertNotIn("timing", self.scheduled_patrol())
+                    self.assertEqual(self.rows()[-1]["reason"], "codex_evidence")
+                    self.assertFalse(self.rows("attempts"))
+            self.assertNotIn("timing", self.scheduled_patrol())
+            self.assertEqual([row["result"] for row in self.rows("attempts")], ["sent"])
+        self.assertIn("timing", self.scheduled_patrol())
 
     def test_real_completion_clock(self):
         # Orca stores Unix milliseconds in a REAL column.
@@ -484,7 +642,10 @@ class Patrol(EvidenceFixture):
         self.patrol()
         self.now = NOW+1200000
         self.agent["updatedAt"] = NOW+200
-        self.patrol(codex_send=False)
+        timing = self.scheduled_patrol(codex_send=False)["timing"]
+        self.assertGreater(timing["codex_recovery"]["count"], 0)
+        for stage in ("candidate", "pre_send", "resolve"):
+            self.assertEqual(timing[f"codex_{stage}_journal"]["count"], 0)
         row = self.observations()[-1]
         self.assertEqual((row["streak"], row["a"]), (1, (2400000-100)/60000))
 
