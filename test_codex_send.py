@@ -1,3 +1,4 @@
+import io
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -349,9 +350,9 @@ class Patrol(EvidenceFixture):
     options = dict(send=True, owner_log_ready=True, verified=["codex"], codex_send=True,
                    message="[見張り番] test")
 
-    def patrol(self, **changes):
+    def patrol(self, *, scheduled_ms=None, **changes):
         return k.tick(self.root, self.state, {**self.options, **changes}, self.cli,
-                      lambda: self.now, codex_dir=self.root)
+                      lambda: self.now, codex_dir=self.root, scheduled_ms=scheduled_ms)
 
     def cli(self, *args):
         if args[:2] == ("agent", "send"):
@@ -413,13 +414,277 @@ class Patrol(EvidenceFixture):
     def scheduled_patrol(self, **changes):
         self.state.mkdir(mode=0o700, exist_ok=True)
         log = k.ScheduleLog(SimpleNamespace(orca_cli="fake"), self.state, lambda: self.now)
-        with patch.object(k, "run_once", lambda *a, **kw: self.patrol(**changes)):
+        with patch.object(k, "run_once", lambda *a, **kw: self.patrol(scheduled_ms=NOW, **changes)):
             log.run(NOW, NOW)
         finish = json.loads((self.state / "schedule.jsonl").read_text().splitlines()[-1])
         self.assertEqual((finish["event"], finish["exit_code"]), ("finish", 0))
-        for secret in ("SECRET", SID, THREAD, str(self.root), "journal_items"):
+        for secret in ("SECRET", SID, THREAD, str(self.root), "journal_items", "cache-keeper-warmup"):
             self.assertNotIn(secret, json.dumps(finish))
         return finish
+
+    def test_owners_rechecked_before_reservation(self):
+        original = self.cli
+
+        def changed(*args):
+            if args == ("agent", "list") and args in self.calls:
+                with self.db:
+                    self.db.execute("""update journal_items set hidden=0 where session_id='other'""")
+            return original(*args)
+
+        with self.db:
+            self.db.execute("""insert into journal_items
+                (rowid,session_id,epoch,kind,root,hidden,codex_thread_id)
+                values (-1,'other','old','message',1,1,?)""", (THREAD,))
+        self.cli = changed
+        timing = self.scheduled_patrol()["timing"]
+        for stage in ("candidate", "pre_send"):
+            self.assertEqual(timing[f"codex_{stage}_owners"]["count"], 1)
+        self.assertEqual(self.rows()[-1]["reason"], "codex_evidence")
+        self.assertFalse(self.rows("attempts"))
+        self.assertFalse(any(c[:2] == ("agent", "send") for c in self.calls))
+
+    def test_warmup_scope(self):
+        queries = []
+
+        class Connection(sqlite3.Connection):
+            def execute(db, sql, params=()):
+                if "select distinct session_id,epoch from journal_items" in sql:
+                    queries.append((sql, params))
+                return super().execute(sql, params)
+
+        with patch.object(k, "readonly", lambda p: Connection(p.as_uri()+"?mode=ro", uri=True)):
+            self.scheduled_patrol()
+            self.assertEqual([args for _, args in queries], [(THREAD,)]*3)
+            sql = queries[0][0]
+            queries.clear()
+            self.agents.clear()
+            self.patrol()
+            for disabled in (dict(send=False), dict(owner_log_ready=False),
+                             dict(codex_send=False), dict(verified=["claude"])):
+                self.scheduled_patrol(**disabled)
+            self.assertEqual(queries, [])
+            for count in (1, 2):
+                self.scheduled_patrol()
+                self.assertEqual(queries, [(sql, ("cache-keeper-warmup",))]*count)
+
+    def test_warmup_after_flush(self):
+        self.agent["state"] = "working"
+        observed = []
+        fixture = self
+
+        class Connection(sqlite3.Connection):
+            def execute(db, sql, params=()):
+                if params == ("cache-keeper-warmup",):
+                    observed.append((len(fixture.rows()),
+                                     len((fixture.state/"stage1.jsonl").read_text().splitlines())))
+                return super().execute(sql, params)
+
+        with patch.object(k, "readonly", lambda p: Connection(p.as_uri()+"?mode=ro", uri=True)):
+            self.scheduled_patrol()
+            self.assertEqual(observed, [(1, 1)])
+            self.assertEqual(len(self.rows()), 1)
+            with patch.object(k.Decisions, "flush", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    self.patrol(scheduled_ms=NOW)
+            self.assertEqual(observed, [(1, 1)])
+
+    def test_warmup_cursor_and_failures(self):
+        with self.db:
+            self.db.executemany("""insert into journal_items
+                (session_id,epoch,kind,root,hidden,codex_thread_id)
+                values (?,1,'message',1,0,'cache-keeper-warmup')""", [("x",), ("y",)])
+        self.agent["state"] = "working"
+
+        def step(name):
+            nonlocal ns
+            trace.append(name)
+            ns += 1_900_000
+            if failure == name:
+                raise sqlite3.OperationalError("SECRET")
+
+        class Cursor(sqlite3.Cursor):
+            def __iter__(cursor):
+                for row in iter(cursor.fetchone, None):
+                    step("row")
+                    yield row
+
+            def close(cursor):
+                super().close()
+                step("close")
+
+        class Connection(sqlite3.Connection):
+            def execute(db, sql, params=()):
+                if params != ("cache-keeper-warmup",):
+                    return super().execute(sql, params)
+                step("execute")
+                return db.cursor(Cursor).execute(sql, params)
+
+        def outcome():
+            with sqlite3.connect(self.state/"keeper.sqlite3") as log:
+                self.assertEqual(log.execute("pragma user_version").fetchone(), (1,))
+                return (list(log.iterdump()), self.observations(), list(self.calls), errors.getvalue())
+
+        with patch.object(k, "warm_codex_owners", return_value=None), patch("sys.stderr", io.StringIO()) as errors:
+            self.scheduled_patrol()
+            control = outcome()
+        self.assertEqual(errors.getvalue(), "")
+
+        with patch.object(k, "readonly", lambda p: Connection(p.as_uri()+"?mode=ro", uri=True)), \
+                patch.object(k, "_section_ns", lambda: ns):
+            for failure, expected in (("execute", ["execute"]), ("row", ["execute", "row", "close"]),
+                                      ("close", ["execute", "row", "row", "close"]),
+                                      (None, ["execute", "row", "row", "close"])):
+                trace, ns = [], 0
+                self.state = self.root/("state-" + (failure or "success"))
+                self.calls.clear()
+                with patch("sys.stderr", io.StringIO()) as errors:
+                    timing = self.scheduled_patrol()["timing"]
+                self.assertEqual(outcome(), control)
+                self.assertEqual(trace, expected)
+                ms = ns // 1_000_000
+                self.assertEqual(timing["codex_owner_warmup"], dict(count=1, total_ms=ms, max_ms=ms))
+                for key in ("stage1_flush", "codex_anchor", "codex_resolve"):
+                    self.assertEqual(timing[key]["total_ms"], 0)
+                self.assertFalse(self.rows("attempts"))
+                self.assertFalse(self.rows("codex_wakes"))
+
+    def test_delivery_rechecks_multiple_owners(self):
+        self.scheduled_patrol()
+        with sqlite3.connect(self.state/"keeper.sqlite3") as log:
+            log.execute("update codex_wakes set state='pending'")
+        with self.db:
+            self.db.execute("""insert into journal_items
+                (session_id,epoch,kind,root,hidden,codex_thread_id)
+                values ('other',1,'message',1,0,?)""", (THREAD,))
+        self.agents.clear()
+        for minutes, expected in ((1, "pending"), (10, "unknown")):
+            self.now = NOW + minutes*k.MINUTE
+            timing = self.scheduled_patrol(codex_send=minutes == 1)["timing"]
+            self.assertEqual(timing["codex_resolve_owners"]["count"], 1)
+            self.assertEqual(timing["codex_owner_warmup"]["count"], 0)
+            self.assertEqual(self.rows("codex_wakes")[0]["state"], expected)
+        self.assertEqual(len(self.rows("attempts")), 1)
+
+    def test_owner_sets_after_edits(self):
+        a, b, newer = (SID, EPOCH), ("other", EPOCH), (SID, "new")
+        insert = """insert into journal_items
+            (rowid,session_id,epoch,kind,root,hidden,codex_thread_id)
+            values (-1,?,?,'message',1,0,?)"""
+        reference = """SELECT DISTINCT session_id, epoch FROM journal_items
+            WHERE kind='message' AND root=1 AND hidden=0 AND codex_thread_id=?"""
+
+        def check(*expected):
+            self.assertEqual(set(self.db.execute(reference, (THREAD,))), set(expected))
+            self.assertEqual(set(self.db.execute(k.CODEX_OWNERS, (THREAD,))), set(expected))
+
+        self.db.execute(insert, (*a, THREAD))
+        check(a)
+        self.db.execute("update journal_items set epoch='new' where rowid=-1")
+        check(a, newer)
+        self.db.execute("delete from journal_items where rowid=-1")
+        self.db.execute(insert, (*newer, THREAD))
+        check(a, newer)
+        self.db.execute("delete from journal_items where rowid=-1")
+        self.db.execute(insert, (*b, THREAD))
+        check(a, b)
+        for excluded, restored in (("hidden=1", "hidden=0"), ("root=0", "root=1"),
+                                   ("kind='status'", "kind='message'"),
+                                   ("codex_thread_id='x'", "codex_thread_id=?")):
+            with self.subTest(excluded=excluded):
+                self.db.execute("update journal_items set "+excluded+" where rowid=-1")
+                check(a)
+                self.db.execute("update journal_items set "+restored+" where rowid=-1",
+                                (THREAD,) if "?" in restored else ())
+                check(a, b)
+        self.db.execute("delete from journal_items where rowid=-1")
+        check(a)
+        for edit, expected in (("delete from journal_items", []),
+                               ("update journal_items set hidden=1", []),
+                               ("update journal_items set root=0", []),
+                               ("update journal_items set codex_thread_id='x'", []),
+                               ("update journal_items set session_id='other'", [b])):
+            self.db.execute("savepoint original")
+            self.db.execute(edit+" where item_id='ap'")
+            check(*expected)
+            self.db.execute("rollback to original")
+            self.db.execute("release original")
+
+    def test_owner_row_reuse_and_database_replacement(self):
+        path = self.root/"agent-session-domain.db"
+        with self.db:
+            self.db.execute("""insert into journal_items
+                (rowid,session_id,epoch,kind,root,hidden,codex_thread_id)
+                values (-1,'other',1,'message',1,0,'unrelated')""")
+        timing = self.scheduled_patrol(exclude=[SID])["timing"]
+        self.assertEqual(timing["codex_owner_warmup"]["count"], 1)
+        maximum = self.db.execute("select max(rowid) from journal_items").fetchone()
+        for replace in (False, True):
+            if replace:
+                self.db.close()
+                path.unlink()
+                path.write_bytes(snapshot)
+                self.db = sqlite3.connect(path)
+                self.addCleanup(self.db.close)
+            else:
+                snapshot = path.read_bytes()
+            with self.db:
+                self.db.execute("delete from journal_items where rowid=-1")
+                self.db.execute("""insert into journal_items
+                    (rowid,session_id,epoch,kind,root,hidden,codex_thread_id)
+                    values (-1,'other',1,'message',1,0,?)""", (THREAD,))
+            self.assertEqual(self.db.execute("select max(rowid) from journal_items").fetchone(), maximum)
+            timing = self.scheduled_patrol()["timing"]
+            self.assertEqual(timing["codex_candidate_owners"]["count"], 1)
+            self.assertEqual(self.rows()[-1]["reason"], "codex_evidence")
+            self.assertFalse(self.rows("attempts"))
+
+    def test_warmup_with_broken_timing(self):
+        self.agents.clear()
+        queries = []
+        readonly = k.readonly
+
+        def traced(path):
+            db = readonly(path)
+            db.set_trace_callback(queries.append)
+            return db
+
+        with patch.object(k, "readonly", traced), patch.object(k, "_section_ns", side_effect=ValueError):
+            self.assertNotIn("timing", self.scheduled_patrol())
+            self.agents.append(self.agent)
+            self.assertNotIn("timing", self.scheduled_patrol())
+        self.assertEqual(sum("cache-keeper-warmup" in q for q in queries), 1)
+        self.assertEqual(self.rows("codex_wakes")[0]["state"], "hit")
+
+    def test_owner_sql_errors_do_not_trigger_warmup(self):
+        queries = []
+
+        class Connection(sqlite3.Connection):
+            def execute(db, sql, params=()):
+                if sql == k.CODEX_OWNERS:
+                    queries.append(params)
+                    if len(queries) == fail_at:
+                        raise sqlite3.OperationalError("SECRET")
+                return super().execute(sql, params)
+
+        with patch.object(k, "readonly", lambda p: Connection(p.as_uri()+"?mode=ro", uri=True)):
+            fail_at = 2
+            self.scheduled_patrol()
+            self.assertEqual(queries, [(THREAD,)]*2)
+            self.assertFalse(self.rows("attempts"))
+            self.assertEqual(self.rows()[-1]["reason"], "codex_evidence")
+            queries.clear()
+            fail_at = 3
+            self.scheduled_patrol()
+            self.assertEqual(queries, [(THREAD,)]*3)
+            self.assertEqual(self.rows("codex_wakes")[0]["state"], "pending")
+            self.agents.clear()
+            self.now += 10*k.MINUTE
+            queries.clear()
+            fail_at = 1
+            self.scheduled_patrol()
+            self.assertEqual(queries, [(THREAD,)])
+            self.assertEqual(self.rows("codex_wakes")[0]["state"], "unknown")
+            self.assertEqual(len(self.rows("attempts")), 1)
 
     def test_candidate_boundaries_and_short_circuit(self):
         ns = 0
@@ -481,6 +746,7 @@ class Patrol(EvidenceFixture):
                 self.assertFalse(self.rows("attempts"))
                 parsed = int(failure != "scan")
                 verified = int(elapsed > 0)
+                self.assertEqual(timing["codex_owner_warmup"]["count"], 1-verified)
                 for part, count, total, longest in (
                         ("paths", 1, 7, 7), ("events", parsed, 11*parsed, 11*parsed),
                         ("journal", 1+verified, verified, 0),
@@ -500,6 +766,7 @@ class Patrol(EvidenceFixture):
         timing = self.scheduled_patrol()["timing"]
         self.assertEqual([row["reason"] for row in self.rows()], ["codex_evidence"]*2)
         self.assertFalse(self.rows("attempts"))
+        self.assertEqual(timing["codex_owner_warmup"]["count"], 0)
         for part, count in (("owners", 2), ("journal", 4), ("paths", 1), ("events", 1)):
             self.assertEqual(timing["codex_candidate_"+part]["count"], count)
 
@@ -749,7 +1016,8 @@ class Patrol(EvidenceFixture):
                 values('codex',?,1,'over','cost_over')""", (k.week_start(NOW)-k.WEEK,))
             log.execute("""insert into codex_wakes(session_id,epoch,updated_ms,seq,state,stop)
                 values('old','old',1,1,'miss','codex_cache_streak')""")
-        self.patrol(always=[SID])
+        timing = self.scheduled_patrol(always=[SID])["timing"]
+        self.assertEqual(timing["codex_owner_warmup"]["count"], 1)
         self.assertEqual(self.rows()[-1]["reason"], "codex_cache_streak")
         with sqlite3.connect(self.state/"keeper.sqlite3") as log:
             log.execute("update codex_wakes set resumed_ms=?", (NOW,))
