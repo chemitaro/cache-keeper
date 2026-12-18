@@ -386,8 +386,7 @@ SECTIONS = ("history", "turns", "mark", "roles", "prefix", "codex_history",
             "codex_recovery", "codex_anchor", "codex_resolve", "ledger_commit", "stage1_flush",
             "codex_candidate_owners", "codex_candidate_journal", "codex_candidate_paths", "codex_candidate_events",
             "codex_pre_send_owners", "codex_pre_send_journal", "codex_pre_send_paths", "codex_pre_send_events",
-            "codex_resolve_owners", "codex_resolve_journal", "codex_resolve_paths", "codex_resolve_events",
-            "codex_owner_warmup")
+            "codex_resolve_owners", "codex_resolve_journal", "codex_resolve_paths", "codex_resolve_events")
 
 
 def expected_timing(cpu_ms, **values):
@@ -759,8 +758,7 @@ class Daemon(Fixture):
         self.agent["updatedAt"] = self.first - 55 * 60000
         with self.db:
             self.db.execute("update journal_items set turn_completed_at=?", (self.agent["updatedAt"],))
-        enabled = dict(ENABLED, codex_send=True, verified=["claude", "codex"])
-        configs = iter([json.dumps(enabled), '{"send":false}', 'SECRET', '{}'])
+        configs = iter([json.dumps(ENABLED), '{"send":false}', 'SECRET', '{}'])
 
         def wait(seconds):
             value = next(configs, None)
@@ -777,38 +775,9 @@ class Daemon(Fixture):
         events = self.events()
         self.assertEqual([e["exit_code"] for e in events[1::2]], [2, 2, 64, 2])
         self.assertEqual([e["cli_calls"] for e in events[1::2]], [7, 4, 0, 4])
-        self.assertEqual([e["timing"]["codex_owner_warmup"]["count"] for e in events[1::2]],
-                         [1, 0, 0, 0])
         self.assertEqual(sum(a[1] == "send" for a in self.calls), 1)
         self.assertEqual([r["hint"] for r in self.observations()], [None, True, True])
         self.assertNotIn("SECRET", str(events) + sys.stderr.getvalue())
-
-    def test_warmup_overrun(self):
-        self.agents.clear()
-        self.config.write_text(json.dumps(dict(ENABLED, verified=["codex"], codex_send=True)))
-        self.db.execute("alter table journal_items add column codex_thread_id")
-        fixture = self
-
-        class Connection(sqlite3.Connection):
-            def execute(db, sql, params=()):
-                if params == ("cache-keeper-warmup",):
-                    fixture.wall += 301000
-                    fixture.stop()
-                return super().execute(sql, params)
-
-        def wait(seconds):
-            self.wall += round(seconds*1000)
-            if self.wall > self.first:
-                self.stop()
-
-        with patch.object(k, "readonly", lambda p: Connection(p.as_uri()+"?mode=ro", uri=True)):
-            self.assertEqual(self.invoke(wait, "--config", str(self.config)), 0)
-        start, finish, skip = self.events()
-        self.assertEqual(finish["duration_ms"], 301000)
-        self.assertEqual(finish["timing"]["codex_owner_warmup"],
-                         dict(count=1, total_ms=301000, max_ms=301000))
-        self.assertEqual(skip, dict(event="skip", reason="overrun", count=1,
-                                    scheduled_ms=self.first+300000))
 
     def test_lock_source_failure_then_observe_and_overrun(self):
         self.state.mkdir(mode=0o700)
@@ -917,14 +886,12 @@ class Guide(unittest.TestCase):
             self.assertEqual(done.stdout, expected)
             path = folder / "schedule.sample.jsonl"
             sample = path.read_text().splitlines()
-            for versions in ("OOOO", "NNNN", "ON", "OMN"):
+            for versions in ("OOOO", "NNNN", "ON"):
                 upgraded = sample.copy()
                 for index, version in zip((1, 3, 6, 9), versions):
                     timing = expected_timing(5)
                     if version == "O":
                         timing = {key: timing[key] for key in ("cpu_ms", *SECTIONS[:11])}
-                    if version == "M":
-                        del timing["codex_owner_warmup"]
                     upgraded[index] = json.dumps(dict(json.loads(sample[index]), timing=timing))
                 path.write_text("\n".join(upgraded) + "\n")
                 result = evaluate(stage1, path)
