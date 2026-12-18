@@ -15,7 +15,8 @@ import sys
 import time
 from bisect import bisect_right
 from collections import Counter, defaultdict, OrderedDict
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,8 +80,55 @@ DAY_MS = 86400000
 DAILY_LIMIT = 24
 
 
+_patrol = ContextVar("patrol", default=None)
+
+
+def _section_ns():
+    return time.monotonic_ns()
+
+
+def checked_ns(value, start=0):
+    if type(value) is not int or value < start or value.bit_length() > 64:
+        raise ValueError
+    return value - start
+
+
+@contextmanager
+def measured(name):
+    timing = _patrol.get()
+    if timing is None or not timing.active:
+        yield
+        return
+    try:
+        start = checked_ns(_section_ns())
+    except Exception:
+        timing.active = False
+    try:
+        yield
+    finally:
+        if timing.active:
+            try:
+                timing.add(name, checked_ns(_section_ns(), start))
+            except Exception:
+                timing.active = False
+
+
+class LedgerConnection(sqlite3.Connection):
+    def __exit__(self, *exc):
+        timing = _patrol.get()
+        try:
+            committing = exc[0] is None and timing is not None and timing.active and self.in_transaction
+        except Exception:
+            timing.active = False
+            committing = False
+        if committing:
+            with measured("ledger_commit"):
+                return super().__exit__(*exc)
+        return super().__exit__(*exc)
+
+
 def ledger(path):
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, factory=LedgerConnection)
     if db.execute("pragma user_version").fetchone()[0] not in (0, 1):
         db.close()
         raise ValueError("schema")
@@ -152,23 +200,25 @@ def turns(db, sid, epoch):
     )
 
 
+@measured("history")
 def history(log, db, sid, epoch, now, chat, provider="claude"):
     if provider == "codex":
-        recent = db.execute("""
+        with measured("codex_history"):
+            recent = db.execute("""
             select item_id, turn_completed_at, sequence from journal_items
             where session_id=? and epoch=? and root=1 and hidden=0 and kind='turn'
             order by sequence desc limit 2""", (sid, epoch)).fetchall()
-        if not recent:
-            return
-        item, end, seq = recent[0]
-        # Orca's REAL column also returns whole Unix milliseconds as floats.
-        whole_ms = type(end) is int or (type(end) is float and end.is_integer())
-        if (not item or not whole_ms or not 0 < end <= now or seq is None
-                or len(recent) > 1 and recent[1][2] == seq
-                or db.execute("""select 1 from journal_items where session_id=? and epoch=?
+            if not recent:
+                return
+            item, end, seq = recent[0]
+            # Orca's REAL column also returns whole Unix milliseconds as floats.
+            whole_ms = type(end) is int or (type(end) is float and end.is_integer())
+            if (not item or not whole_ms or not 0 < end <= now or seq is None
+                    or len(recent) > 1 and recent[1][2] == seq
+                    or db.execute("""select 1 from journal_items where session_id=? and epoch=?
                     and root=1 and hidden=0 and kind='turn' and item_id<>?
                     and turn_completed_at>=? limit 1""", (sid, epoch, item, end)).fetchone()):
-            return
+                return
     sent = {
         r[0]
         for r in log.execute(
@@ -182,23 +232,25 @@ def history(log, db, sid, epoch, now, chat, provider="claude"):
         except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
             return
     work_ms = None
-    for index, (turn, completed, compact) in enumerate(turns(db, sid, epoch)):
-        if not isinstance(completed, (float, int)) or not math.isfinite(completed) or completed <= 0:
-            return
-        if index == 0:
-            chat.latest = (turn, completed)
-            chat.completed = (now - completed) / MINUTE
-        if completed > now:
-            return
-        if turn in sent:
-            chat.streak += 1
-        elif not compact:
-            work_ms = completed
-            chat.work = (now - completed) / MINUTE
-            break
-    # Unary + lets SQLite filter by kind instead of walking every position.
-    candidate = db.execute(
-        """
+    with measured("turns"):
+        for index, (turn, completed, compact) in enumerate(turns(db, sid, epoch)):
+            if not isinstance(completed, (float, int)) or not math.isfinite(completed) or completed <= 0:
+                return
+            if index == 0:
+                chat.latest = (turn, completed)
+                chat.completed = (now - completed) / MINUTE
+            if completed > now:
+                return
+            if turn in sent:
+                chat.streak += 1
+            elif not compact:
+                work_ms = completed
+                chat.work = (now - completed) / MINUTE
+                break
+    with measured("mark"):
+        # Unary + lets SQLite filter by kind instead of walking every position.
+        candidate = db.execute(
+            """
         SELECT count(*), min(CASE WHEN json_valid(payload_json) THEN 1 ELSE 0 END),
                CASE WHEN count(*)=1 AND min(CASE WHEN json_valid(payload_json) THEN 1 ELSE 0 END)=1
                     THEN json_extract(payload_json,'$.observedAt') END
@@ -210,22 +262,22 @@ def history(log, db, sid, epoch, now, chat, provider="claude"):
         GROUP BY +sequence
         ORDER BY min(CASE WHEN json_valid(payload_json) THEN 1 ELSE 0 END), +sequence DESC
         LIMIT 1""",
-        (sid, epoch),
-    ).fetchone()
-    if candidate is None:
-        mark = None
-    elif candidate[0] == 1 and candidate[1]:
-        mark = (candidate[2],)
-    else:
-        # Keep the original plan's tie winner and whether it reaches malformed JSON.
-        mark = db.execute(
-            """
+            (sid, epoch),
+        ).fetchone()
+        if candidate is None:
+            mark = None
+        elif candidate[0] == 1 and candidate[1]:
+            mark = (candidate[2],)
+        else:
+            # Keep the original plan's tie winner and whether it reaches malformed JSON.
+            mark = db.execute(
+                """
             SELECT json_extract(payload_json,'$.observedAt')
             FROM journal_items WHERE session_id=? AND epoch=? AND hidden=0 AND root=1
               AND kind='status' AND json_extract(payload_json,'$.body.compaction') IS NOT NULL
             ORDER BY sequence DESC LIMIT 1""",
-            (sid, epoch),
-        ).fetchone()
+                (sid, epoch),
+            ).fetchone()
     if not mark:
         chat.compacted = False if chat.completed is not None else None
     elif isinstance(mark[0], (int, float)) and 0 < mark[0] <= now:
@@ -645,6 +697,7 @@ class PrefixProof(NamedTuple):
     reread: tuple | None
 
 
+@measured("prefix")
 def check_prefix(latest, worktree, now, claude_dir, claude_json,
                  settings_history=None, scope=None, previous=None):
     directory = claude_dir or Path.home() / ".claude"
@@ -702,7 +755,8 @@ class Decisions:
         with self.log:
             self.log.executemany(INSERT_DECISION, (row for row, _ in batch.values()))
         for _, line in batch.values():
-            print(line, file=self.records, flush=True)
+            with measured("stage1_flush"):
+                print(line, file=self.records, flush=True)
 
 
 def private_state(state):
@@ -1159,6 +1213,7 @@ def pulse(agent, runs):
         return False
 
 
+@measured("roles")
 def roles(org, active, a, chat):
     runs = {
         r[0]
@@ -1694,6 +1749,26 @@ def absolute_path(value):
     return path
 
 
+class PatrolTiming:
+    sections = ("history", "turns", "mark", "roles", "prefix", "codex_history",
+                "codex_recovery", "codex_anchor", "codex_resolve", "ledger_commit", "stage1_flush")
+
+    def __init__(self):
+        self.cpu_start = checked_ns(time.process_time_ns())
+        self.active = True
+        self.stats = {name: (0, 0, 0) for name in self.sections}
+
+    def add(self, name, elapsed):
+        count, total, longest = self.stats[name]
+        self.stats[name] = count + 1, total + elapsed, max(longest, elapsed)
+
+    def finish(self):
+        result = dict(cpu_ms=checked_ns(time.process_time_ns(), self.cpu_start) // 1_000_000)
+        for name, (count, total, longest) in self.stats.items():
+            result[name] = dict(count=count, total_ms=total // 1_000_000, max_ms=longest // 1_000_000)
+        return result
+
+
 class ScheduleLog:
     def __init__(self, args, state, clock):
         self.settings_history = SettingsHistory()
@@ -1710,14 +1785,37 @@ class ScheduleLog:
 
     def run(self, scheduled_ms, tick_ms):
         start = time.monotonic_ns()
+        try:
+            timing = PatrolTiming()
+        except Exception:
+            timing = None
         times = dict(scheduled_ms=scheduled_ms, tick_ms=tick_ms)
         self.write("start", **times)
         cli = Cli(self.args.orca_cli)
-        code = run_once(self.args, self.state, cli, self.clock, settings_history=self.settings_history, **times)
+        try:
+            token = _patrol.set(timing)
+        except Exception:
+            token = timing = None
+        try:
+            code = run_once(self.args, self.state, cli, self.clock,
+                            settings_history=self.settings_history, **times)
+        finally:
+            if token is not None:
+                try:
+                    _patrol.reset(token)
+                except Exception:
+                    if timing is not None:
+                        timing.active = False
         end = self.clock()
         duration = time.monotonic_ns() - start
+        extra = {}
+        if timing is not None and timing.active:
+            try:
+                extra["timing"] = timing.finish()
+            except Exception:
+                pass
         self.write(
-            "finish", **times, duration_ms=duration // 1_000_000, exit_code=code,
+            "finish", **times, **extra, duration_ms=duration // 1_000_000, exit_code=code,
             cli_calls=cli.calls, cli_ms=cli.elapsed_ns // 1_000_000,
             retries=cli.retries, budget_exhausted=cli.exhausted,
         )
@@ -2486,6 +2584,7 @@ class CodexSeries:
             self.files.read(uid, self.now)
 
 
+@measured("codex_recovery")
 def recovered_codex(log, db, sid, epoch, now):
     cursor = log.execute("""select a.*,w.state from attempts a left join codex_wakes w
         using(session_id,epoch,updated_ms) where a.session_id=? and a.epoch=?
@@ -2520,6 +2619,7 @@ def dedicated_turn(timeline, users, inputs, tid):
         raise ValueError
 
 
+@measured("codex_anchor")
 def codex_anchor(db, files, sid, epoch, latest, now):
     series = CodexSeries(db, files, (sid, epoch), now)
     item, completed = latest
@@ -2588,6 +2688,7 @@ def codex_hold(log):
         return "codex_pending"
 
 
+@measured("codex_resolve")
 def resolve_codex(log, db, directory, now, files=None):
     cursor = log.execute("""select a.*,w.seq from codex_wakes w join attempts a
         using(session_id,epoch,updated_ms) where w.state='pending' and a.provider='codex'""")

@@ -2,6 +2,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from unittest.mock import patch
+from types import SimpleNamespace
 import unittest
 
 import keeper as k
@@ -366,6 +367,41 @@ class Patrol(EvidenceFixture):
         if args[:2] == ("agent", "wait"):
             return dict(requestId="req", orcaSessionId=SID, status="done", turn="own", outcome="success")
         return super().cli(*args)
+
+    def test_patrol_timing(self):
+        events = []
+        log = k.ScheduleLog(SimpleNamespace(orca_cli="fake"), self.state, lambda: NOW)
+        clock = iter(range(0, 10**12, 1_000_000))
+        def scheduled(*args, **kwargs):
+            return k.tick(self.root, self.state, self.options, self.cli, lambda: self.now,
+                          codex_dir=self.root, scheduled_ms=NOW)
+
+        with patch.object(log, "write", lambda event, **data: events.append(data)), \
+                patch.object(k, "run_once", scheduled), \
+                patch("time.monotonic_ns", clock.__next__):
+            log.run(NOW, NOW)
+            self.assertEqual(events[-1]["exit_code"], 0)
+            self.assertEqual([row["result"] for row in self.rows("attempts")], ["sent"])
+            timing = events[-1]["timing"]
+            for key in ("codex_history", "codex_recovery", "codex_anchor", "turns", "mark", "roles"):
+                self.assertEqual(timing[key], dict(count=2, total_ms=2, max_ms=1), key)
+            self.assertEqual(timing["history"], dict(count=2, total_ms=18, max_ms=9))
+            self.assertEqual(timing["codex_resolve"], dict(count=1, total_ms=3, max_ms=3))
+            self.assertEqual(timing["stage1_flush"], dict(count=1, total_ms=1, max_ms=1))
+            self.assertEqual(timing["ledger_commit"], dict(count=7, total_ms=7, max_ms=1))
+            self.assertEqual(timing["prefix"]["count"], 0)
+            with sqlite3.connect(self.state / "keeper.sqlite3") as db:
+                db.execute("update codex_wakes set state='pending'")
+            log.run(NOW, NOW)
+            self.assertEqual(events[-1]["timing"]["codex_resolve"]["count"], 1)
+            self.assertEqual(len(self.rows("attempts")), 1)
+            with self.db:
+                self.db.execute("delete from journal_items")
+            log.run(NOW, NOW)
+            timing = events[-1]["timing"]
+            self.assertEqual(timing["codex_history"]["count"], 1)
+            for key in ("turns", "mark", "codex_recovery", "codex_anchor", "codex_resolve"):
+                self.assertEqual(timing[key]["count"], 0, key)
 
     def test_real_completion_clock(self):
         # Orca stores Unix milliseconds in a REAL column.
