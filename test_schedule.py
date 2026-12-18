@@ -9,9 +9,10 @@ import plistlib
 import sys
 import tempfile
 import unittest
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import keeper as k
 from test_keeper import ENABLED, EPOCH, NOW, SID, UPDATED, TickFixture
@@ -381,6 +382,18 @@ class Clock(unittest.TestCase):
             self.assertEqual(k.decide(k.Chat(SID, "done", age, work=1)).action, expected)
 
 
+SECTIONS = ("history", "turns", "mark", "roles", "prefix", "codex_history",
+            "codex_recovery", "codex_anchor", "codex_resolve", "ledger_commit", "stage1_flush")
+
+
+def expected_timing(cpu_ms, **values):
+    result = dict(cpu_ms=cpu_ms)
+    for name in SECTIONS:
+        count, total, longest = values.get(name, (0, 0, 0))
+        result[name] = dict(count=count, total_ms=total, max_ms=longest)
+    return result
+
+
 class Events(Fixture):
     def setUp(self):
         super().setUp()
@@ -403,10 +416,11 @@ class Events(Fixture):
     def test_empty_and_failed_read(self):
         log = k.ScheduleLog(self.args, self.state, lambda: 350000)
         self.agents = []
-        self.assertEqual(log.run(300000, 301000), 350000)
+        with patch("time.process_time_ns", side_effect=[100, 3_999_999]):
+            self.assertEqual(log.run(300000, 301000), 350000)
         self.assertEqual(self.events(), [
             dict(event="start", scheduled_ms=300000, tick_ms=301000),
-            dict(event="finish", scheduled_ms=300000, tick_ms=301000, duration_ms=5,
+            dict(event="finish", timing=expected_timing(3), scheduled_ms=300000, tick_ms=301000, duration_ms=5,
                  exit_code=0, cli_calls=3, cli_ms=5, retries=0, budget_exhausted=False),
         ])
         self.run_cli.side_effect = subprocess.TimeoutExpired(["SECRET"], 15)
@@ -414,6 +428,237 @@ class Events(Fixture):
         finish = self.events()[-1]
         self.assertEqual((finish["exit_code"], finish["cli_calls"], finish["retries"]), (1, 2, 1))
         self.assertNotIn("SECRET", str(self.events()) + sys.stderr.getvalue())
+
+    def timed_run(self, code=0, step=1_000_000):
+        clock = iter(range(0, 10**12, step))
+        with patch("time.monotonic_ns", clock.__next__), patch("time.process_time_ns", return_value=0):
+            k.ScheduleLog(self.args, self.state, lambda: NOW).run(NOW, NOW)
+        finish = self.events()[-1]
+        self.assertEqual(finish["exit_code"], code)
+        timing = finish["timing"]
+        self.assertEqual(set(timing), {"cpu_ms", *SECTIONS})
+        self.assertEqual(timing["cpu_ms"], 0)
+        self.assertIs(type(timing["cpu_ms"]), int)
+        for name in SECTIONS:
+            self.assertEqual(set(timing[name]), {"count", "total_ms", "max_ms"})
+            for value in timing[name].values():
+                self.assertIs(type(value), int)
+                self.assertGreaterEqual(value, 0)
+        return timing
+
+    def test_history_and_recheck(self):
+        def timeout(argv, **kwargs):
+            if argv[2] == "send":
+                raise subprocess.TimeoutExpired(argv, 15)
+            return self.run_command(argv)
+
+        self.run_cli.side_effect = timeout
+        with patch.object(k, "load_config", return_value=ENABLED):
+            timing = self.timed_run(2)
+        self.assertEqual(len(self.rows("attempts")), 1)
+        for key in ("roles", "prefix", "turns", "mark", "history"):
+            elapsed = 5 if key == "history" else 1
+            self.assertEqual(timing[key], dict(count=2, total_ms=2*elapsed, max_ms=elapsed), key)
+
+    def test_batch_totals_and_rounding(self):
+        self.agents = [dict(self.agent, orcaSessionId=f"SECRET-{i}") for i in range(33)]
+        statements = []
+        ledger = k.ledger
+
+        def trace(path):
+            db = ledger(path)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(k, "ledger", trace):
+            timing = self.timed_run(step=800_000)
+        self.assertEqual(statements.count("COMMIT"), 2)
+        self.assertEqual(len(self.observations()), 33)
+        self.assertEqual(timing, expected_timing(0, ledger_commit=(2, 1, 0),
+                                                 roles=(33, 26, 0), stage1_flush=(33, 26, 0)))
+        self.assertNotIn("SECRET", str(self.events()))
+
+    def test_timing_failure_drops_only_optional_fields(self):
+        log = k.ScheduleLog(self.args, self.state, lambda: NOW)
+        self.timed_run()
+        error = RuntimeError("SECRET")
+        for target, effect in [
+            ("keeper.PatrolTiming", error), ("keeper._section_ns", error),
+            ("keeper._section_ns", [1, error]), ("keeper._section_ns", [2, 1]),
+            ("keeper._section_ns", [False, 1]), ("keeper.PatrolTiming.add", error),
+            ("time.process_time_ns", error), ("time.process_time_ns", [0, error]),
+            ("time.process_time_ns", [3, 2]), ("time.process_time_ns", [0, 1.5]),
+            ("keeper.PatrolTiming.finish", error),
+        ]:
+            with self.subTest(target=target, effect=effect):
+                before = len(self.observations())
+                with patch(target, side_effect=effect):
+                    self.assertEqual(log.run(NOW, NOW), NOW)
+                finish = self.events()[-1]
+                self.assertEqual(finish["exit_code"], 0)
+                self.assertNotIn("timing", finish)
+                self.assertEqual(len(self.observations()), before + 1)
+                self.assertEqual(self.timed_run()["history"]["count"], 1)
+        self.assertNotIn("SECRET", str(self.events()) + sys.stderr.getvalue())
+
+    def test_timing_failure_preserves_sql_and_diagnostics(self):
+        log = k.ScheduleLog(self.args, self.state, lambda: NOW)
+        ledger = k.ledger
+        readonly = k.readonly
+
+        def trace(open_db):
+            def connect(path):
+                db = open_db(path)
+                db.set_trace_callback(statements.append)
+                return db
+            return connect
+
+        with self.db:
+            self.db.execute("""insert into journal_items values
+                (?,?,'SECRET','status',null,1,0,null,'{',2)""", (SID, EPOCH))
+        baseline = None
+        for failure in (None, "keeper.PatrolTiming", "keeper._section_ns",
+                        "keeper.PatrolTiming.add", "time.process_time_ns", "keeper.PatrolTiming.finish"):
+            statements = []
+            with patch.object(k, "ledger", trace(ledger)), patch.object(k, "readonly", trace(readonly)), \
+                    patch("sys.stderr", io.StringIO()) as errors:
+                if failure:
+                    with patch(failure, side_effect=RuntimeError("SECRET")):
+                        log.run(NOW, NOW)
+                else:
+                    log.run(NOW, NOW)
+            finish = self.events()[-1]
+            self.assertEqual(finish["exit_code"], 1)
+            self.assertEqual(errors.getvalue(), "cache-keeper: source or storage unavailable\n")
+            if not failure:
+                self.assertEqual(finish.pop("timing")["mark"]["count"], 1)
+                baseline = statements, finish
+            else:
+                self.assertEqual((statements, finish), baseline, failure)
+
+    def test_transaction_probe_failure_preserves_commit(self):
+        log = k.ScheduleLog(self.args, self.state, lambda: NOW)
+        with patch.object(k.LedgerConnection, "in_transaction",
+                          property(lambda db: 1 / 0)):
+            log.run(NOW, NOW)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(len(self.observations()), 1)
+        self.assertNotIn("timing", self.events()[-1])
+
+    def test_early_return_and_mark_retry(self):
+        with self.db:
+            self.db.execute("update journal_items set turn_completed_at=?", (NOW + 1,))
+        timing = self.timed_run()
+        self.assertEqual(timing["history"], dict(count=1, total_ms=3, max_ms=3))
+        self.assertEqual(timing["mark"]["count"], 0)
+        with self.db:
+            self.db.execute("update journal_items set turn_completed_at=?", (UPDATED,))
+            self.db.execute("""insert into journal_items values
+                (?,?,'SECRET','status',null,1,0,null,'{',2)""", (SID, EPOCH))
+        timing = self.timed_run(1)
+        self.assertEqual(timing["mark"], dict(count=1, total_ms=1, max_ms=1))
+        self.assertEqual(timing["history"]["count"], 1)
+        self.assertNotIn("SECRET", str(self.events()) + sys.stderr.getvalue())
+
+    def test_sql_rollback_and_commit_failure(self):
+        ledger = k.ledger
+        for operation in ("INSERT", "COMMIT"):
+            denied = []
+
+            def authorize(action, name, *args):
+                if (operation == "COMMIT" and action == sqlite3.SQLITE_TRANSACTION and name == "COMMIT"
+                        or operation == "INSERT" and action == sqlite3.SQLITE_INSERT and name == "decisions"):
+                    denied.append(name)
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            def connect(path):
+                db = ledger(path)
+                db.set_authorizer(authorize)
+                return db
+
+            with patch.object(k, "ledger", connect):
+                timing = self.timed_run(1)
+            self.assertEqual(len(denied), 1)
+            self.assertEqual(timing["ledger_commit"]["count"], int(operation == "COMMIT"))
+            self.assertEqual(timing["stage1_flush"]["count"], 0)
+            self.assertEqual(self.rows(), [])
+            self.assertEqual(self.observations(), [])
+
+    def test_failed_output_is_not_replayed(self):
+        output = print
+        attempts = []
+
+        def write(*args, file, **kw):
+            if getattr(file, "name", "").endswith("stage1.jsonl"):
+                attempts.append(kw["flush"])
+                raise OSError("SECRET")
+            output(*args, file=file, **kw)
+
+        with patch("builtins.print", write):
+            timing = self.timed_run(1)
+        self.assertEqual(attempts, [True])
+        self.assertEqual(timing["stage1_flush"]["count"], 1)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.observations(), [])
+        self.assertEqual(sys.stderr.getvalue(), "cache-keeper: source or storage unavailable\n")
+
+    def test_original_exception_and_context_cleanup(self):
+        log = k.ScheduleLog(self.args, self.state, lambda: NOW)
+        original = RuntimeError("original")
+        for failure in ("set", "reset"):
+            context = Mock(wraps=ContextVar("test", default=None))
+            getattr(context, failure).side_effect = ValueError("SECRET")
+            with patch.object(k, "_patrol", context):
+                log.run(NOW, NOW)
+                self.assertNotIn("timing", self.events()[-1])
+                with patch.object(k, "_section_ns") as clock:
+                    self.tick()
+                    clock.assert_not_called()
+                with patch.object(k, "turns", side_effect=original), \
+                        patch.object(k, "_section_ns", side_effect=ValueError("SECRET")):
+                    with self.assertRaises(RuntimeError) as caught:
+                        log.run(NOW, NOW)
+                self.assertIs(caught.exception, original)
+                self.assertEqual(self.events()[-1]["event"], "start")
+            self.assertEqual(self.timed_run()["history"]["count"], 1)
+
+    def test_clock_and_body_fail_together(self):
+        log = k.ScheduleLog(self.args, self.state, lambda: NOW)
+        error = RuntimeError("original")
+        with patch.object(k, "turns", side_effect=error), \
+                patch.object(k, "_section_ns", side_effect=[0, 1, ValueError("SECRET")]):
+            with self.assertRaises(RuntimeError) as caught:
+                log.run(NOW, NOW)
+        self.assertIs(caught.exception, error)
+        self.assertEqual([event["event"] for event in self.events()], ["start"])
+        self.assertEqual(self.timed_run()["history"]["count"], 1)
+
+    def test_duplicate_flush_and_variable_durations(self):
+        self.agents *= 2
+        # Advance only during each stage1 print.
+        output = print
+        delays = iter([1_900_000, 3_200_000])
+
+        def write(*args, file, **kw):
+            if getattr(file, "name", "").endswith("stage1.jsonl"):
+                self.ns += next(delays)
+            output(*args, file=file, **kw)
+
+        with patch("builtins.print", write):
+            k.ScheduleLog(self.args, self.state, lambda: NOW).run(NOW, NOW)
+        timing = self.events()[-1]["timing"]
+        self.assertEqual(timing["ledger_commit"]["count"], 2)
+        self.assertEqual(timing["stage1_flush"], dict(count=2, total_ms=5, max_ms=3))
+        self.assertEqual(len(self.observations()), 2)
+
+    def test_finish_write_failure_is_not_retried(self):
+        log = k.ScheduleLog(self.args, self.state, lambda: NOW)
+        with patch.object(log, "write", side_effect=[None, OSError("SECRET")]) as write:
+            with self.assertRaises(OSError):
+                log.run(NOW, NOW)
+        self.assertEqual([call.args[0] for call in write.call_args_list], ["start", "finish"])
+        self.assertEqual(len(self.rows()), 1)
 
     def test_mixed_decisions_and_skip(self):
         self.tick()
@@ -450,6 +695,8 @@ class Events(Fixture):
         self.args.config = self.root / "SECRET"
         log.run(600000, 600000)
         self.assertEqual([r.get("exit_code") for r in self.events()], [None, 1, None, 64])
+        self.assertEqual([r["timing"]["history"]["count"] for r in self.events()
+                          if r["event"] == "finish"], [0, 0])
         self.assertNotIn("SECRET", str(self.events()) + sys.stderr.getvalue())
 
 
@@ -554,6 +801,8 @@ class Daemon(Fixture):
             self.assertEqual(self.invoke(wait), 0)
         events = self.events()
         self.assertEqual([e["exit_code"] for e in events if e["event"] == "finish"], [75, 1, 0])
+        self.assertEqual([e["timing"]["history"]["count"] for e in events
+                          if e["event"] == "finish"], [0, 0, 1])
         self.assertEqual(events[-2]["duration_ms"], 471000)
         self.assertEqual(events[-1], dict(event="skip", reason="overrun", count=1,
                                          scheduled_ms=self.first + 900000))
@@ -632,6 +881,16 @@ class Guide(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             expected = block("docs/evaluation.md", "出力：\n\n```text\n", "```\n")
             self.assertEqual(done.stdout, expected)
+            path = folder / "schedule.sample.jsonl"
+            sample = path.read_text().splitlines()
+            for limit in (4, 2):
+                upgraded = sample.copy()
+                for index in (1, 3, 6, 9)[:limit]:
+                    upgraded[index] = json.dumps(dict(json.loads(sample[index]), timing=expected_timing(5)))
+                path.write_text("\n".join(upgraded) + "\n")
+                result = evaluate(stage1, path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
             old = evaluate(stage1)
             self.assertEqual(old.returncode, 0, old.stderr)
             common = [line for line in expected.splitlines(True) if line.startswith("[共通]")]

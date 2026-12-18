@@ -846,6 +846,8 @@ EOF
 | `finish` | `scheduled_ms`、`tick_ms`、`duration_ms`（開始から終了までのミリ秒）、`exit_code`、`cli_calls`（CLI の試行数）、`cli_ms`（CLI の待ち時間の合計）、`retries`（再試行の数）、`budget_exhausted`（CLI の上限に達したか） |
 | `skip` | `scheduled_ms`、`count`、`reason`（`overrun` または `delayed`）。`scheduled_ms` から300000ずつ `count` 回の予定を飛ばした |
 
+`finish` には任意の `timing` も付きます。旧版や計測に失敗した回では省かれ、処理時間は不明です。`cpu_ms` は巡回中に本プロセスが使った CPU 時間です。各処理の `count` は実行回数、`total_ms` と `max_ms` は経過時間の合計と最長の1回（ミリ秒）です。未実行は3項目とも0です。1ミリ秒未満の端数は集計後に切り捨てるので、時間が0でも実行回数を確認してください。`history` に含まれる `turns` など、区間は重なります。[処理別の時間の読み方](docs/evaluation.md#処理別の時間の読み方) を参照してください。
+
 `start` に同じ `tick_ms` の `finish` が続かない巡回は、強制終了されたか、終了を記録できなかったものです。成功には数えません。集計と旧版との比較は [docs/evaluation.md](docs/evaluation.md) にあります。
 
 ## 未確定の送信
