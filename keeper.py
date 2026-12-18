@@ -1154,11 +1154,6 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 decisions.pending[sid] = (row, line)
                 if sending or len(decisions.pending) == 32:
                     decisions.flush()
-        if (scheduled_ms is not None and not files.owners_attempted
-                and config.get("send") is True and config.get("owner_log_ready") is True
-                and config.get("codex_send") is True and "codex" in config.get("verified", [])):
-            decisions.flush()
-            warm_codex_owners(db)
         return exit_code
 
 
@@ -1776,7 +1771,7 @@ RESOLVE = codex_sections("resolve")
 class PatrolTiming:
     sections = ("history", "turns", "mark", "roles", "prefix", "codex_history",
                 "codex_recovery", "codex_anchor", "codex_resolve", "ledger_commit", "stage1_flush",
-                *CANDIDATE, *PRE_SEND, *RESOLVE, "codex_owner_warmup")
+                *CANDIDATE, *PRE_SEND, *RESOLVE)
 
     def __init__(self):
         self.cpu_start = checked_ns(time.process_time_ns())
@@ -2530,27 +2525,11 @@ def codex_journal(db, key):
     return items, messages, submissions, receipts
 
 
-CODEX_OWNERS = """select distinct session_id,epoch from journal_items
-    where kind='message' and root=1 and hidden=0 and codex_thread_id=?"""
-
-
-@measured("codex_owner_warmup")
-def warm_codex_owners(db):
-    # Read the same pages without retaining any evidence for a later decision.
-    try:
-        with closing(db.execute(CODEX_OWNERS, ("cache-keeper-warmup",))) as rows:
-            for _ in rows:
-                pass
-    except Exception:
-        pass
-
-
 class CodexFiles:
     def __init__(self, directory):
         self.directory = directory
         self.paths = None
         self.loaded = {}
-        self.owners_attempted = False
 
     def read(self, uid, now, *, sections=None):
         if self.paths is None:
@@ -2624,9 +2603,9 @@ class CodexSeries:
         if self.source != source:
             raise BlockingIOError
         for uid in self.threads:
-            self.files.owners_attempted = True
             with measured(self.sections, "owners"):
-                owners = self.db.execute(CODEX_OWNERS, (uid,))
+                owners = self.db.execute("""select distinct session_id,epoch from journal_items
+                where kind='message' and root=1 and hidden=0 and codex_thread_id=?""", (uid,))
                 rows = owners.fetchall()
             if rows != [self.key]:
                 raise ValueError
