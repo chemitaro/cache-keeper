@@ -470,6 +470,7 @@ def settings_digest(path, before):
             raise ValueError
     if type(data.get("spinnerTipsEnabled")) is bool:
         del data["spinnerTipsEnabled"]
+    data.pop("hooks", None)
     return digest(canonical(data))
 
 
