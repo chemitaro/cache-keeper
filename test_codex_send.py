@@ -1,6 +1,8 @@
 import io
 import json
 import sqlite3
+import warnings
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -519,12 +521,19 @@ class Patrol(EvidenceFixture):
                 step("execute")
                 return db.cursor(Cursor).execute(sql, params)
 
+        @contextmanager
+        def diagnostics():
+            # GC can report unrelated SQLite connections during either patrol.
+            with warnings.catch_warnings(), patch("sys.stderr", io.StringIO()) as stream:
+                warnings.filterwarnings("ignore", r"unclosed database in <", ResourceWarning)
+                yield stream
+
         def outcome():
-            with sqlite3.connect(self.state/"keeper.sqlite3") as log:
+            with closing(sqlite3.connect(self.state/"keeper.sqlite3")) as log:
                 self.assertEqual(log.execute("pragma user_version").fetchone(), (1,))
                 return (list(log.iterdump()), self.observations(), list(self.calls), errors.getvalue())
 
-        with patch.object(k, "warm_codex_owners", return_value=None), patch("sys.stderr", io.StringIO()) as errors:
+        with patch.object(k, "warm_codex_owners", return_value=None), diagnostics() as errors:
             self.scheduled_patrol()
             control = outcome()
         self.assertEqual(errors.getvalue(), "")
@@ -537,7 +546,7 @@ class Patrol(EvidenceFixture):
                 trace, ns = [], 0
                 self.state = self.root/("state-" + (failure or "success"))
                 self.calls.clear()
-                with patch("sys.stderr", io.StringIO()) as errors:
+                with diagnostics() as errors:
                     timing = self.scheduled_patrol()["timing"]
                 self.assertEqual(outcome(), control)
                 self.assertEqual(trace, expected)
