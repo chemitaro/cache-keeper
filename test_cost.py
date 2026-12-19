@@ -804,59 +804,11 @@ class Weekly(Records, unittest.TestCase):
 
 
 class Installation(unittest.TestCase):
-    def test_job(self):
-        import os
-        import plistlib
-        import subprocess
-        import sys
-
+    def test_weekly_job_retired(self):
         label = "com.chemitaro.cache-keeper.cost"
-        template = Path(label+".plist.template")
-        self.assertTrue(template.is_file())
-        job = plistlib.loads(template.read_bytes())
-        self.assertEqual(job["Label"], label)
-        self.assertNotIn("KeepAlive", job)
-        self.assertIs(job["RunAtLoad"], True)
-        self.assertEqual(job["StartInterval"], 3600)
-        daemon = plistlib.loads(Path("com.chemitaro.cache-keeper.plist.template").read_bytes())
-        self.assertEqual(job["ProgramArguments"], daemon["ProgramArguments"][:-1]+["--weekly-cost"])
-        readme = Path("README.md").read_text()
-        register = readme.split("<!-- cost-install -->\n```sh\n")[1].split("\n```")[0]
-        remove = readme.split("<!-- cost-remove -->\n```sh\n")[1].split("\n```")[0]
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            cfg = home/".config/cache-keeper"
-            cfg.mkdir(parents=True)
-            (cfg/"config.json").write_text('{"send":false}')
-            (home/"python3").symlink_to(sys.executable)
-            for name in ("mkdir", "id", "install", "mv", "mktemp"):
-                import shutil
-                (home/name).symlink_to(shutil.which(name))
-            for name, script in [
-                ("plutil", 'test "$1" = -lint && test -s "$2"'),
-                ("launchctl", '''case "$1" in
-                    bootstrap) > "$HOME/${3##*/}.active" ;;
-                    print) test -f "$HOME/${2##*/}.plist.active" ;;
-                    bootout) /bin/rm "$HOME/${2##*/}.plist.active" ;;
-                    *) exit 1 ;;
-                esac''')]:
-                tool = home/name
-                tool.write_text("#!/bin/sh\n"+script)
-                tool.chmod(0o700)
-            def run(script):
-                return subprocess.run(["/bin/sh", "-c", script], env=dict(HOME=tmp, PATH=tmp),
-                                      capture_output=True, text=True)
-            done = run(register)
-            self.assertEqual(done.returncode, 0, done.stderr)
-            installed = home/"Library/LaunchAgents"/(label+".plist")
-            self.assertEqual(plistlib.loads(installed.read_bytes())["ProgramArguments"][2],
-                             str(Path("keeper.py").resolve()))
-            self.assertNotEqual(run(register).returncode, 0)
-            for file in (cfg/"com.chemitaro.cache-keeper.plist",
-                         installed.with_name("com.chemitaro.cache-keeper.plist"),
-                         home/"com.chemitaro.cache-keeper.plist.active"):
-                file.touch()
-            done = run(remove)
-            self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertFalse(installed.exists())
-            self.assertFalse((home/(label+".plist.active")).exists())
+        self.assertFalse(Path(label+".plist.template").exists())
+        for doc in ("README.md", "docs/evaluation.md"):
+            text = Path(doc).read_text(encoding="utf-8")
+            self.assertNotIn(label, text)
+            self.assertNotIn("<!-- cost-install -->", text)
+            self.assertNotIn("<!-- cost-remove -->", text)
