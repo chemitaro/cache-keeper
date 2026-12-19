@@ -1367,7 +1367,7 @@ class Command(PrefixFixture):
             self.assertEqual(self.invoke(), 0)
             self.assertEqual(self.rows()[-1]["reason"], reason)
         self.assertEqual({p.name for p in self.state.iterdir()},
-                         {"keeper.sqlite3", "tick.lock", "stage1.jsonl"})
+                         {"keeper.sqlite3", "tick.lock", "codex.lock", "stage1.jsonl"})
         with closing(sqlite3.connect(self.state / "keeper.sqlite3")) as db:
             dump = str(list(db.iterdump())) + (self.state / "stage1.jsonl").read_text()
         for secret in (UUID, str(self.root), "private-input", "cache_read_input_tokens"):
