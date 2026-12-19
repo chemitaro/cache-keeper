@@ -6,9 +6,7 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 
 常駐の `schedule.jsonl` で、長かった巡回の `finish` にある `timing` を見ます。旧版や計測障害でこの項目がない回は未計測です。下の比較スクリプトはこの項目を使わず、新旧が混ざっても同じ基準で集計します。
 
-常駐では主巡回の `finish.codex_submitted` が専用スレッドに渡す予定の候補数です。0 は配信確認だけを表します。後続の `finish.codex_offpath` のうち、内側の `scheduled_ms` と `tick_ms` が元の巡回と一致するものを探します。完了後に一度だけ付き、終了や再起動で未回収なら欠測です。起動できなかった場合は終了値1、呼び出し0です。
-
-`codex_offpath` の `duration_ms`、`exit_code`、`cli_calls`、`cli_ms`、`retries`、`budget_exhausted`（0か1）、`timing` は専用側の分です。主巡回の `timing` で照合回数が0でも、専用側の同名区間を確認します。CLI の上限は元の巡回と共有します。並行区間のプロセス CPU 時間は重なるので合算できません。計測失敗時はその側の `timing` が欠けます。
+全 chat を同じ巡回で扱います。旧版の Codex 専用スレッドの時間は含みません。
 
 各区間の `count` は処理に入った回数で、早期終了や失敗、送信直前の再検査も含みます。`total_ms` は経過時間の合計、`max_ms` は最長の1回です。例えば `turns` が200回で合計40,000 ms、最大35,000 ms なら、1回に時間が集中しています。未実行は3項目とも0です。合計と最大はそれぞれ集計後にミリ秒未満を切り捨てます。
 
@@ -16,27 +14,10 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 |---|---|
 | `history` | 履歴の確認全体 |
 | `turns`、`mark` | 履歴のうちターンの逐次取得と判定、圧縮の印の検索。印の再照会は最初の検索と合わせて1回 |
-| `codex_history`、`codex_recovery` | 履歴のうち Codex の完了順の検証、送信済みの照合 |
-| `roles`、`prefix` | 役割の確認、起動根拠と設定の確認 |
-| `codex_anchor`、`codex_resolve` | Codex の候補時と送信直前の照合、未決着分と送信後の配信確認・台帳更新 |
+| `roles` | 役割の確認 |
 | `ledger_commit`、`stage1_flush` | 台帳の取引を確定する試行（失敗時の後始末を含む）、判断ログ1行ずつの書き出し |
 
-`ledger_commit` は `codex_resolve` と重なることがあります。履歴の内数や計測外の処理もあるので、区間の総和は `duration_ms` と一致しません。`timing.cpu_ms` は子プロセスや待ち時間を除いた本プロセスの CPU 時間（ミリ秒）です。巡回時間との差だけでは待ちの原因は分かりません。CLI の待ち時間は従来の `cli_ms` で確認します。
-
-Codex の確認に時間がかかったら、以下の接頭辞と処理名を組み合わせて `timing` 直下の値を読みます。
-
-| 接頭辞 | 段階 | 親区間 |
-|---|---|---|
-| `codex_candidate_` | 候補を選ぶとき | `codex_anchor` |
-| `codex_pre_send_` | 送信直前の予約前 | `codex_anchor` |
-| `codex_resolve_` | 未決着分と予約後の配信確認をまとめたもの | `codex_resolve` |
-
-- `owners` はスレッドごとの持ち主の照会から全件取得までです。例えば `codex_pre_send_owners.max_ms` が 70000 なら、送信直前の照会のうち最長の1回が70秒です。
-- `journal` は履歴の取得（SQL 4本で1回）です。再検査のための取得も数えます。
-- `paths` は日付階層をたどってファイルの一覧を作る処理全体で1回です。
-- `events` は開いたファイルを読み、解析する処理で1回です。予約後に再解析した分は配信確認に入ります。
-
-一覧や解析結果を再利用した分は数えません。例えば未決着分の確認で先に一覧を作ると、候補時の `paths` は未実行（3項目とも0）になり得ます。旧行で内訳のキーがなければ未計測です。内訳は親の一部なので合算せず、最大値同士も別の呼び出しの場合があるため差し引きません。処理ごとの CPU 時間や待ちの原因、対象の会話は特定できません。
+`history` は `turns` と `mark` を含むので合算しません。
 
 ## 前提
 
@@ -45,20 +26,11 @@ Codex の確認に時間がかかったら、以下の接頭辞と処理名を�
 - `schedule.jsonl` は常駐だけが書き、手動の実行や旧版は書きません。
 - 記録や CLI の出力は外部に配布しません。
 
-### 遅れて確定する Codex の判断
+### 応答の確認
 
-`stage1.jsonl` は後続の巡回が先に書かれることがあります。`tick_ms` と `at_ms` で観測順を確かめます。`codex_busy` は前の組の処理中か排他競合、`codex_late` は期限切れ、`codex_cancelled` は中止で、いずれも結果は `observe` です。`codex_not_sent` は予約後の未送信で結果は `not_sent` です。4理由とも窓内の保留に数えます。
+全 chat の `attempts` で `result`、`reply`、`turn_started_ms`、`turn_completed_ms` を確認します。Orca で照合した応答 turn の最後の assistant メッセージが単一のテキストブロックで、前後の空白を除いて NO_REPLY なら `no_reply`、ほかは `other`、照合不能なら `unknown` です。本文は保存しません。送信結果と返答内容は別に評価します。
 
-確認中の仮行は台帳だけに残ります。次の照会で、未確定の観測や予約後の未送信を調べます。強制終了で残った仮行は再開されず、確定済みでもログ追記前の停止で欠測し得ます。実際の送信は `attempts` と `sends` を照合します。受付情報の欠落だけでは未送信と判断できません。
-
-```sh
-sqlite3 -readonly "$HOME/.local/state/cache-keeper/keeper.sqlite3" <<'SQL'
-SELECT d.rowid,d.at_ms,d.reason,d.result,a.cost_ms,a.result,w.state
-FROM decisions d LEFT JOIN attempts a USING(session_id,epoch,updated_ms)
-LEFT JOIN codex_wakes w USING(session_id,epoch,updated_ms)
-WHERE d.reason IN ('codex_checking','codex_not_sent') ORDER BY d.rowid;
-SQL
-```
+即時確定なら判断行、後日確定なら `kind=reply` 行に記録します。会話・世代・更新時刻で対応を取り、後者を判断件数に含めません。Antigravity は Google AI Pro の利用枠を消費します。使用量やキャッシュ命中、費用削減の効果は測れません。
 
 ## stage1.jsonl の項目
 
@@ -70,29 +42,29 @@ SQL
 | `scheduled_ms` | 常駐の巡回の予定の時刻（300000の倍数）。手動の実行と旧版の行にはない |
 | `session_id`、`epoch` | 会話（接頭辞なし）と世代。`/clear` をまたいで照合しない |
 | `state` | 会話の状態（`working`、`blocked`、`waiting`、`done`） |
-| `provider` | 提供元（`claude`、`codex`、`antigravity`） |
+| `provider` | Orca が返す agent 名 |
 | `role` | 役割。`home`（bot の Home）、`waiting`（稼働中の直属 worker を待つ統括）、`finished`（最新の依頼が completed/failed の worker）、`open`（依頼中の worker）、`former`（元統括）、`bot`（bot の別室）、`chat`（その他） |
 | `a`、`b`、`c` | 実作業、更新、最新の完了 turn からの分。`c` は起こしの応答やまとめも含む。未来の時刻なら負 |
-| `window_clock` | 窓の判断に使った時計。Claude と Codex は `completed`（最新の完了 turn）、Antigravity は `updated`（更新）。この項目のない行は窓の時計を更新に限っていた旧版の行 |
-| `window_ms` | `window_clock` の起点の時刻。Claude と Codex は最新の完了 turn の時刻、Antigravity は `updated_ms`。分からなければ `null` |
+| `window_clock` | 窓の判断に使った時計。全 chat で `completed`（最新の完了 turn）。旧行には `updated` もある。この項目のない行は窓の時計を更新に限っていた旧版の行 |
+| `window_ms` | `window_clock` の起点の時刻。全 chat で最新の完了 turn の時刻。分からなければ `null` |
 | `window_in_range` | 更新時刻が有効で、採用した時計の経過が設定の窓（`start` 以上 `end` 未満）の中か。分からなければ `false`。状態や送信の可否とは独立 |
 | `compacted` | 最後の圧縮の印が最後の実作業より新しい（まとめ後未使用）か。不明は `null` |
 | `mark_ms` | 最後の圧縮の印の時刻 |
 | `hint` | 観測時に `agent read --limit 1` の末尾が利用者の `/compact` か。判断には使わない。`done` で停止中でない会話を、`send` が true でないときだけ調べる |
 | `streak` | 連続した照合済みの起こし応答の数。観測だけでは増えない。実作業でリセット |
 | `warning` | 26回目以降の窓での worker の再確認の結果。`live_worker`、`no_live_worker`、`unavailable`、未実施は `null` |
-| `action`、`reason` | 元の判断（`wake`、`sleep`、`none`、`miss`、`cold`）と理由（`home`、`workers`、`compacted`、`early`、`outside_window`、`not_done`、`bot_inactive`、`time_unknown`、`receipt_unknown`、`prefix_changed`、`prefix_unknown`、`api_unknown`、`api_expired`、`daily_limit` など）。`early`・`outside_window` は `window_clock` の時計で決まる。`prefix_changed` はキャッシュの先頭に関わる設定（Claude Code の設定ファイルと MCP の設定）が、記録に残る最後の描き直し（指示の読み込みかリクエストの形の記録の新しい方）より後に更新された、`prefix_unknown` はそれを確かめられなかったため送らなかった行。`api_unknown` は Claude の記録で最後の呼び出しと応答を確かめられなかった、`api_expired` は最後の呼び出しから60分以上たっていたため送らなかった行（README の「Claude の呼び出しの確認」）。どれも `action` は `none`、元の判断の理由は残らない |
-| `control` | 適用した制御（`excluded`、`coord_pulse`、`always`）。なしは `null`。`prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired`・`daily_limit` の行でも適用した制御のまま |
+| `action`、`reason` | 判断と理由。旧版の `prefix_changed`、`prefix_unknown`、`api_unknown`、`api_expired` は新規判断では発生しない |
+| `control` | `excluded`、`coord_pulse`、`always`。なしは `null` |
 | `effective` | 制御を適用した後の判断 |
 | `in_window` | `b` が設定の窓（`start` 以上 `end` 未満）の中か。Claude でも更新の時計のままで、旧版の行と比べるために残す |
 | `miss` | 同じ更新（`session_id`・`epoch`・`updated_ms`）の前回の判断が `early` で、今回が上端以降のときだけ1度真。`early` と上端は採用した時計で決まるが、単位は更新のままなので、更新をまたいだ見逃しは数えない（後述の実効窓で数える）。初見の古い更新、窓を見た後、既に報告した窓外は `action` が `cold` |
 | `safety` | 送信前の安全確認。`ok`、`unsafe_c`（`c` が0分以上60分未満でない）、`worker_unknown`（再確認不能） |
 | `result` | 処理結果。観測だけなら `observe`。送信時は `sent`、`pending`、`unknown`、`limit` など |
-| `send_ms`、`send_c` | 送信の直前に `c` を取り直したときだけ付く、その確認時刻と `c`。送信の直前の先頭の検査（`prefix_changed`・`prefix_unknown`）で止めた行には付かず、呼び出しの検査（`api_unknown`・`api_expired`）で止めた行には付く。実際の送信時刻は台帳の `sends` を見る |
+| `send_ms`、`send_c` | 送信の直前に `c` を取り直したときだけ付く、その確認時刻と `c`。実際の送信時刻は台帳の `sends` を見る |
 
 ## 圧縮候補の観測
 
-既定は無効です。`send=false` のまま設定に `"compact_observe": true` を加え、次巡以降の `stage1.jsonl` を調べます。手動・常駐とも Claude の chat の最終判断について、上から最初に一致した行だけに `compact` が付きます。
+既定は無効です。`send=false` のまま設定に `"compact_observe": true` を加え、次巡以降の `stage1.jsonl` を調べます。手動・常駐とも全 chat の最終判断について、上から最初に一致した行だけに `compact` が付きます。
 
 | 条件 | `compact.trigger` |
 |---|---|
@@ -135,7 +107,7 @@ COMPACT
 最初の `tick_ms` から7日間を切り出して数えます。Codex の完了窓は18〜24分に固定し、それ以外の窓の値は設定の `start`・`end`（既定 53・59）に合わせます。
 
 - **窓の見逃し**：更新の時計による従来の集計で、旧版と比べるために残します。分母は、同じ `session_id`・`epoch`・`updated_ms` で窓の前（`b < start`）と上端以降（`b >= end`）の両方が見えた休みです。途中で更新された休みや、観測の始めか終わりで切れた休みは除きます。分子は、そのうち窓内を1度も見なかった休みです。分母が0なら評価できません。
-- **実効窓の見逃し**：新版が実際に使った時計による集計です。`window_clock` のある done の行（`bot_inactive` を除く）を、`provider`・`session_id`・`epoch`・`window_clock`・`window_ms` の組ごとにまとめ、`at_ms − window_ms` が設定の窓の前・中・後のどれかを求めます。分母は前と上端以降の両方が見えた組、分子はそのうち窓内を1度も見なかった組です。更新だけが進んでも Claude の組は分かれないので、従来の集計では除かれる、更新をまたいだ見逃しも数えます。窓内の行が下記の役割・本人入力、先頭・呼び出し、日次上限の保留だけだった組は見逃しに数えず、「窓内の保留だけ」として別に数えます。
+- **実効窓の見逃し**：新版が実際に使った時計による集計です。`window_clock` のある done の行（`bot_inactive` を除く）を、`provider`・`session_id`・`epoch`・`window_clock`・`window_ms` の組ごとにまとめ、`at_ms − window_ms` が設定の窓の前・中・後のどれかを求めます。分母は前と上端以降の両方が見えた組、分子はそのうち窓内を1度も見なかった組です。更新だけが進んでも同じ完了の組は分かれないので、従来の集計では除かれる、更新をまたいだ見逃しも数えます。窓内の行が下記の役割・本人入力、先頭・呼び出し、日次上限の保留だけだった組は見逃しに数えず、「窓内の保留だけ」として別に数えます。
   - `window_clock` のない旧版の行は「旧行」、世代・`b`・`window_ms` が欠けた行や、`window_ms` が判断の時刻より後の行は「欠測・不正」として別に数え、補いません。旧行だけ、または分母が0なら評価不能です。
   - 設定の `start`・`end` が一定で、収集が途中で欠けていない区間で比べます。版の切替や設定の変更をまたぐ区間、記録が欠けた区間（「旧版との比較」の欠落）は改善の根拠に使いません。
 - **手掛かりの見落とし・誤検出**：`compacted` と `hint` が両方とも既知の行だけを使います。見落としは「印ありで手掛かりなし」、分母は印あり。誤検出は「手掛かりありで印なし」、分母は手掛かりあり。
@@ -143,8 +115,7 @@ COMPACT
 - **役割と本人入力による保留**：初回と予約前に、委任不明は `dispatch_unknown`、直属の配下の状態不明は `worker_unknown` です。送信候補だけ一覧を取り直し、取得失敗や所属消失は `role_unknown`、停止や役割の変化で送れなくなれば `role_changed` です。追加読取も256回・180秒の巡回予算に含み、超過時は終了値1で打ち切ります。重複・日次上限の確認後、同世代の host/device 入力が予約直前の0〜60,000 ms 前なら `recent_input`、時刻や由来が判別不能、未来、時計逆行、読取失敗なら `input_unknown` が優先です。`typedBy` なし・null と、本人以外を示す空でない文字列の `by` は除きます。
 - **数え方**：この6理由は初回の `role` と `control` を残し、`action` と `effective` が `none`、`result` が `observe` です。`send_ms` と `send_c` は算出後だけ付きます。週次の理由別件数と両集計の「窓内の保留だけ」に含め、送信や予約には数えません。保留だけなら終了値0です。
 - **日次上限による保留**：`daily_limit` は同じ会話の当日の予約が24件以上で止めた行です。`send_ms` と `send_c` が付き、`effective` は `none`、`result` は `observe` です。週次集計では理由別に独立して数えます。両集計とも、窓内が `daily_limit` だけの組も「窓内の保留だけ」に含め、見逃しに含めません。予約数は配送件数や token 費用を示しません。
-- **先頭の変更と呼び出しによる保留**：`reason` が `prefix_changed`・`prefix_unknown`・`api_unknown`・`api_expired` の行の数です。`api_unknown` が続けば、記録の形の変化や、従来の形の会話で更新の時計が窓の外にあることを疑います。会話ごとに続く期間と、`prefix_unknown` の割合も確かめます。`prefix_unknown` が多ければ参照先（`--claude-dir`、`--claude-json`）や記録の形の変化を疑います。`prefix_changed` は設定の無関係な編集でも起き（過剰な抑止）、描き直しの記録だけで基準が進むと設定の変更を見逃します。抽出した会話の内訳を README の「保留が続くとき」の手順で確かめ、説明できない抑止は別に数えます。
-- **完了時計だけ窓内**：`c` は窓内だが `b` は窓の前という行の数です。新版の Claude ではこの行も窓内として判断します。
+- **完了時計だけ窓内**：`c` は窓内だが `b` は窓の前という行の数です。新版の全 chat ではこの行も窓内として判断します。
 - **巡回の欠落**：`tick_ms` の間隔が5分より大きく空いていないかを確かめます。常駐では次の「旧版との比較」のスクリプトで、`schedule.jsonl` の飛ばし、予定の空白、終了のない開始を数えます。
 - `open` で `180 <= a < 480` の窓内の行は、`idle` を長くする案と比べるための材料です。判断は設定の `idle` のままです。
 
@@ -167,6 +138,8 @@ first = None
 with open(sys.argv[1], encoding="utf-8") as f:
     for line in f:
         r = json.loads(line)
+        if r.get("kind") == "reply":
+            continue
         first = first or r["tick_ms"]
         if r["tick_ms"] >= first + 7 * 86400000:
             break
@@ -290,6 +263,8 @@ def rows(path, *keys):
                 r = json.loads(line)
             except ValueError:
                 r = None
+            if isinstance(r, dict) and r.get("kind") == "reply":
+                continue
             if isinstance(r, dict) and all(type(r.get(k)) is int for k in keys):
                 good.append(r)
             else:
@@ -477,8 +452,8 @@ JSONL
 
 1件でも止めるもの：
 
-- 同じ窓への二重送信（同じ更新か、Claude と Codex の同じ完了 turn への2回目の送信。更新だけが変わった再送を含む）
-- `done` 以外、または抑止中の会話への送信（`prefix_changed`・`prefix_unknown` で保留した会話を含む）
+- 同じ窓への二重送信（同じ更新か、全 chat で同じ完了 turn への2回目の送信。更新だけが変わった再送を含む）
+- `done` 以外、または抑止中の会話への送信
 - 送信の直前60秒以内の本人の入力（同じ世代の user の入力で、`typedBy.by` が host/device のものの `observedAt`）
 - 起こしの応答による道具の使用や外部への送信
 - 送信台帳 `sends` を読む別の記録の道具での、本人の入力との取り違えや収集の停止
@@ -488,9 +463,7 @@ JSONL
 - 受理不明が日次5%超
 - 1巡の上限10件に達する巡回が3巡連続
 - 完了から送信までが60秒超の割合が日次1%超（`turn_id` と `journal_items.item_id` で応答を引き、完了時刻を送信時刻から引く）
-- 応答が200 token 超の回、または未圧縮で文脈の半分超を書き込む回が、それぞれ日次1%超
-- 週の起こしの費用が、防げた再読の費用を超えた場合、または同じ提供元で2暦週連続で欠測した場合
-- 費用の中央値が想定の2倍超
+新規送信では Claude の先頭・API 呼び出しと Codex の利用通知の検査を廃止しました。費用超過、2週連続の欠測、連続したキャッシュ不命中・不明による新しい自動停止はありません。旧予約による未解除停止は全 chat に適用します。使用量が見えない場合に token 数や費用を推定して停止判定に使いません。
 
 前提が変わったとき：
 
@@ -500,7 +473,7 @@ JSONL
 
 止めるときは設定の `send` を `false` に戻します。新しい送信は止まり、未確定の照会と観測は続きます。台帳や記録を消して再試行しません。
 
-## 週次費用の読み方
+## 週次費用の読み方（旧予約のみ）
 
 [README の導入手順](../README.md#5-週次費用のジョブを登録する)に従い、別ジョブの最終終了値、手動の `--weekly-cost`、台帳の報告と停止行を毎週照合します。巡回の記録を集計した前節の数値とは別です。提供元別に予約時刻で UTC 月曜0時から翌月曜0時未満までをまとめます。初回の予約週は `partial=true` で、導入前の予約は含みません。
 
@@ -511,9 +484,9 @@ JSONL
 - `unknown` の週は金額と token 内訳が null です。`reasons` の incomplete は未決着・資料不足、invalid は不正値や帰属の重複、source は会話データベースの読取失敗です。従来のターン ID から UUID が得られない場合や、相乗り・保留中の入力を区別できない場合は、会話の世代、操作と完了ターン、対応する記録の形式と欠落をローカルで調べます。識別子や本文を報告に写しません。変わり得る不足には週末から24時間まで待ち、確定後の遅着では再計算しません。
 - 未集計や単発欠測では継続します。`cost_late` は初回の遅延検知時刻です。観測待ちもあり得るので未実行と決めつけず、登録・終了値・最古の open を確認します。超過または連続する2暦週の欠測で停止し、後の正常週でも自動解除しません。同額は手動判断です。調査と再開は README の「停止後の再開」に従います。
 
-## Codex の初週報告
+## Codex の初週報告（旧予約のみ）
 
-2026年12月23日に報告します。未導入なら「未開始」、有効化後7日未満なら「暫定」とし、7日経過後に補完します。初週後も記録は続きます。外部の有効化記録を失った場合は起点不明と明記します。
+以下は旧版で取得済みの値を調べる手順です。新版で観測を一巡して列を追加してから使います。
 
 `sqlite3 -readonly "$HOME/.local/state/cache-keeper/keeper.sqlite3"` で `.parameter init` の後、`.parameter set :start_ms 1800000000000` と `.parameter set :as_of 1800086400000` の例を、記録した有効化時刻と集計時刻（ともに UTC Unix ミリ秒）に置き換えて実行します。予約時刻の上端を含めず、状態は実行時点の値です。遅着・解除で変わるため暫定出力も保全します。
 
@@ -521,21 +494,21 @@ JSONL
 SELECT a.cost_ms,coalesce(w.state,'missing'),w.first_input,w.first_cached,
        w.input_sum,w.cached_sum,w.decided_ms,w.stop,w.resumed_ms
 FROM attempts a LEFT JOIN codex_wakes w USING(session_id,epoch,updated_ms)
-WHERE a.provider='codex' AND a.cost_ms>=:start_ms
+WHERE a.orca_only=0 AND a.provider='codex' AND a.cost_ms>=:start_ms
   AND a.cost_ms<min(:as_of,:start_ms+604800000) ORDER BY a.cost_ms;
 SELECT count(*),count(CASE WHEN state='hit' THEN 1 END),
        count(CASE WHEN state='miss' THEN 1 END),
        count(CASE WHEN state='unknown' OR state IS NULL THEN 1 END),
        avg(CASE state WHEN 'hit' THEN 1.0 WHEN 'miss' THEN 0.0 END)
 FROM attempts LEFT JOIN codex_wakes USING(session_id,epoch,updated_ms)
-WHERE provider='codex' AND cost_ms>=:start_ms
+WHERE orca_only=0 AND provider='codex' AND cost_ms>=:start_ms
   AND cost_ms<min(:as_of,:start_ms+604800000);
 SELECT week,status,reservations,stop,resumed_ms,report FROM cost_weeks
 WHERE provider='codex' AND week+604800000>:start_ms
   AND week<min(:as_of,:start_ms+604800000) ORDER BY week;
 ```
 
-各回の初回と合計の入力・読取、状態、停止・解除、件数、欠測、命中率と週次の確定状況を報告します。公開時は識別子や本文を出しません。命中率は hit ÷ (hit + miss)、分母ゼロの NULL は算出不能です。初回読取ゼロが miss で、後続の読取では覆りません。未配送確認済みは undelivered、証拠待ちは pending、10分以上経った最初の照合でも不明なら unknown です。missing は台帳欠落で調査が必要です。miss と unknown が会話をまたいで連続2回なら停止し、hit で連続数を戻し、undelivered は飛ばします。遅着は週次に使い、安全判定を変更しません。
+旧版では各回の初回と合計の入力・読取、状態、停止・解除、件数、欠測、命中率と週次の確定状況を報告します。公開時は識別子や本文を出しません。命中率は hit ÷ (hit + miss)、分母ゼロの NULL は算出不能です。初回読取ゼロが miss で、後続の読取では覆りません。未配送確認済みは undelivered、証拠待ちは pending、10分以上経った最初の照合でも不明なら unknown です。missing は台帳欠落で調査が必要です。miss と unknown が会話をまたいで連続2回なら停止し、hit で連続数を戻し、undelivered は飛ばします。遅着は週次に使い、安全判定を変更しません。
 
 週次は初週と重なる暦週全体です。予約履歴があれば `--weekly-cost` の Claude 報告に `codex` が加わります。片側の pending・error でも他方を確認します。終了値は設定不正64、障害1、超過・欠測2、待ち75、正常0の順に優先します。`codex-astra-30m-v1` の tokens は standard（入力272,000以下）と long（超過）ごとの総入力・読取・書込・出力です。全要求を[固定価格](specs/codex-send/design.md#d5-提供元別の週次比較)で評価します。便益は実利用間が30分以上かつ各隣接差が30分未満のときだけ、前の最終入力と途中の全読取と次の初回読取の最小量に、次の通常単価と読取単価の差を掛けます。料金も保持期間も仮説です。
 
@@ -589,7 +562,7 @@ WHERE provider='codex' AND week+604800000>:start_ms
 
 ## Antigravity の手動測定
 
-信頼できる自分の既定 HOME の記録を使い、リポジトリのルートで `python3 -B measure_agy.py` を引数なしで実行します。毎回全期間を集計し、終了値0で標準出力に JSON が1件出ます。`clock=turn_completed_at`、`usage_status=unavailable`、`send_enabled=false` を確認します。
+信頼できる自分の既定 HOME の記録を使い、リポジトリのルートで `python3 -B measure_agy.py` を引数なしで実行します。毎回全期間を集計し、終了値0で標準出力に JSON が1件出ます。`clock=turn_completed_at`、`usage_status=unavailable`、`send_enabled=false` を確認します。この値は測定ツール自身を指します。巡回を有効にした後は起こしも間隔に混じります。
 
 ### 観測範囲と偏り
 

@@ -203,7 +203,7 @@ class Observation(fixture.TickFixture):
                                        values (?,?,1,'pending','old')""", (fixture.SID, fixture.EPOCH))
                 opts = dict(fixture.ENABLED, **config, compact_observe=enabled)
                 codes = [k.tick(self.root, self.state, opts, self.cli, lambda: self.now + offset,
-                                self.root, self.root / "settings", scheduled_ms=scheduled)
+                                scheduled_ms=scheduled)
                          for offset in offsets]
                 rows = self.observations()
                 extras = [r.pop("compact", None) for r in rows]
@@ -276,7 +276,8 @@ class Observation(fixture.TickFixture):
             self.assertEqual((codes, extras), ([0], [None] * 3))
         for codes, rows, extras in self.compare("idle", idle=55):
             self.assertEqual(extras[0]["trigger"], "idle")
-            self.assertEqual(extras[1:], [None, None])
+            self.assertIsNone(extras[1])
+            self.assertEqual(extras[2]["trigger"], "idle")
 
     def test_budget(self):
         for i in range(10):

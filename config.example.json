@@ -1,10 +1,7 @@
 {
   "send": false,
-  "codex_send": false,
   "compact_observe": false,
-  "prefix_recheck": true,
   "owner_log_ready": false,
-  "verified": [],
   "start": 53,
   "end": 59,
   "idle": 180,

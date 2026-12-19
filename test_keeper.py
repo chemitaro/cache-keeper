@@ -401,8 +401,7 @@ class Tick(TickFixture):
         attempt, = self.rows("attempts")
         self.assertEqual((attempt["cost_ms"], attempt["cost_done_ms"], attempt["cost_anchor"]),
                          (NOW, NOW, "turn:initial"))
-        week, = self.rows("cost_weeks")
-        self.assertEqual((week["reservations"], week["status"]), (1, "open"))
+        self.assertFalse(self.rows("cost_weeks"))
         self.assertEqual(
             self.rows("sends"),
             [
@@ -432,6 +431,7 @@ class Tick(TickFixture):
             self.tick(**opts)
             self.assertEqual(self.observations()[-1]["safety"], "unsafe_c")
             self.assertEqual(self.rows("attempts"), [])
+        self.db.execute("delete from journal_items")
         self.turn("fresh", NOW - 58 * 60000)
 
         def slow(*args):
@@ -448,13 +448,13 @@ class Tick(TickFixture):
 
     def test_recheck_and_gate(self):
         self.tick(send=True, verified=["claude"])
-        self.tick(send=True, owner_log_ready=True)
+        self.tick(send=False, owner_log_ready=True)
         self.agent["agent"] = "codex"
         self.tick(send=True, owner_log_ready=True, verified=["codex"])
         self.assertEqual(self.observations()[-1]["action"], "cold")
         self.assertFalse(self.rows("attempts"))
         self.agent["agent"] = "antigravity"
-        self.tick(send=True, owner_log_ready=True, verified=["antigravity"])
+        self.tick(send=True, owner_log_ready=False, verified=["antigravity"])
         self.agent["agent"] = "claude"
         count = 0
 
@@ -791,7 +791,7 @@ class Tick(TickFixture):
         cfg = k.load_config(folder / "config.example.json")
         self.assertFalse(cfg["send"])
         self.assertFalse(cfg["owner_log_ready"])
-        self.assertEqual(cfg["verified"], [])
+        self.assertNotIn("verified", cfg)
         job = plistlib.loads(
             (folder / "com.chemitaro.cache-keeper.plist.template").read_bytes()
         )
@@ -1091,7 +1091,8 @@ class DailyLimit(TickFixture):
         self.tick(send=False)
         rows = self.rows("attempts")
         self.assertEqual([r.pop("quota_day") for r in rows], [23148] * 23)
-        for name in ("cost_ms", "cost_anchor", "cost_done_ms"):
+        self.assertEqual([r.pop("orca_only") for r in rows], [0] * 23)
+        for name in ("cost_ms", "cost_anchor", "cost_done_ms", "reply", "turn_started_ms", "turn_completed_ms"):
             self.assertEqual([r.pop(name) for r in rows], [None] * 23)
         self.assertEqual([r.pop("provider") for r in rows], ["claude"] * 23)
         self.assertEqual(rows, before)
@@ -1221,14 +1222,14 @@ class DailyLimit(TickFixture):
         self.legacy(24)
         with sqlite3.connect(self.path) as db:
             db.execute("update attempts set result='sent'")
-        for override in (dict(send=False), dict(owner_log_ready=False), dict(verified=[])):
+        for override in (dict(send=False), dict(owner_log_ready=False)):
             self.assertEqual(self.tick(**{**ENABLED, **override}), 0)
             self.assertEqual(self.rows()[-1]["reason"], "recent")
         for provider in ("codex", "antigravity"):
             self.agent["agent"] = provider
             self.assertEqual(self.tick(**ENABLED), 0)
             self.assertEqual(self.rows()[-1]["reason"],
-                             "outside_window" if provider == "codex" else "recent")
+                             "outside_window" if provider == "codex" else "daily_limit")
         self.agent["agent"] = "claude"
         with sqlite3.connect(self.path) as db:
             db.execute("update attempts set epoch=?, result='unknown', request='req' "
@@ -1552,7 +1553,7 @@ class Compatibility(TickFixture):
         self.assertTrue(log.read_bytes().startswith(prefix))
         self.assertEqual(
             [r["result"] for r in self.observations()],
-            ["sent", "pending", "observe", "duplicate", "sent"],
+            ["sent", "pending", "sent", "observe", "duplicate", "sent"],
         )
         self.assertEqual(
             self.observations()[-1],
@@ -1585,7 +1586,7 @@ class Compatibility(TickFixture):
                 safety="ok",
                 result="sent",
                 send_ms=self.now,
-                send_c=55,
+                send_c=55, reply="unknown", turn_started_ms=None, turn_completed_ms=self.now + 10,
             ),
         )
 
@@ -1943,9 +1944,9 @@ class MarkQuery(TickFixture):
                 self.compare(provider)
             self.db.execute("update journal_items set turn_completed_at=null")
             self.compare("codex", early=True)
-            self.compare()
+            self.compare(early=True)
             self.db.execute("delete from journal_items where kind='status'")
-            self.compare()
+            self.compare(early=True)
 
     def patrol(self, case, original):
         self.state = self.root / f"{case}-{original}"

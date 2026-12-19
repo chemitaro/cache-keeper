@@ -293,7 +293,7 @@ class Batch(Fixture):
         self.assertEqual([r["reason"] for r in self.rows()[:3]],
                          ["input_unknown", "recent_input", "role_unknown"])
         self.assertEqual([r["session_id"] for r in self.rows("attempts")], list(map(str, range(2, 12))))
-        self.assertEqual(self.rows("cost_weeks")[0]["reservations"], 10)
+        self.assertFalse(self.rows("cost_weeks"))
         self.assertEqual(sum(c[1] == "send" for c in self.calls), 10)
 
     def test_partial_batch_on_budget_and_no_transaction_during_read(self):
@@ -382,11 +382,7 @@ class Clock(unittest.TestCase):
             self.assertEqual(k.decide(k.Chat(SID, "done", age, work=1)).action, expected)
 
 
-SECTIONS = ("history", "turns", "mark", "roles", "prefix", "codex_history",
-            "codex_recovery", "codex_anchor", "codex_resolve", "ledger_commit", "stage1_flush",
-            "codex_candidate_owners", "codex_candidate_journal", "codex_candidate_paths", "codex_candidate_events",
-            "codex_pre_send_owners", "codex_pre_send_journal", "codex_pre_send_paths", "codex_pre_send_events",
-            "codex_resolve_owners", "codex_resolve_journal", "codex_resolve_paths", "codex_resolve_events")
+SECTIONS = ("history", "turns", "mark", "roles", "ledger_commit", "stage1_flush")
 
 
 def expected_timing(cpu_ms, **values):
@@ -459,7 +455,7 @@ class Events(Fixture):
         with patch.object(k, "load_config", return_value=ENABLED):
             timing = self.timed_run(2)
         self.assertEqual(len(self.rows("attempts")), 1)
-        for key in ("roles", "prefix", "turns", "mark", "history"):
+        for key in ("roles", "turns", "mark", "history"):
             elapsed = 5 if key == "history" else 1
             self.assertEqual(timing[key], dict(count=2, total_ms=2*elapsed, max_ms=elapsed), key)
 

@@ -469,7 +469,7 @@ class Patrol(TickFixture):
                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
         for enabled in (True, False):
-            config.write_text(json.dumps(dict(self.options, send=enabled)))
+            config.write_text(json.dumps(dict(self.options, send=enabled, owner_log_ready=False)))
             for mode in ([], ["--daemon"]):
                 self.now = due - 1
                 with patch.object(sys, "argv", argv + mode), patch("time.sleep", wait), \
@@ -521,5 +521,4 @@ class Patrol(TickFixture):
         self.assertEqual([c[1] for c in self.calls if c[1] in ("send", "wait")], ["send", "wait"])
         self.assertEqual(len(self.rows("attempts")), 1)
         self.assertFalse(self.rows("sends"))
-        self.assertEqual([(r["provider"], r["reservations"]) for r in self.rows("cost_weeks")],
-                         [("claude", 1)])
+        self.assertFalse(self.rows("cost_weeks"))
