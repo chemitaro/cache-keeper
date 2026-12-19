@@ -105,6 +105,42 @@ class Patrol(EvidenceFixture):
             return dict(requestId="req", orcaSessionId=SID, status="done", turn="own", outcome="success")
         return super().cli(*args)
 
+    def check_timing(self, provider, age, elapsed, expected):
+        previous = NOW - age * k.MINUTE
+        self.agent.update(agent=provider, updatedAt=NOW - 1)
+        with self.db:
+            self.db.execute("update journal_items set turn_completed_at=? where kind='turn'",
+                            (previous,))
+        cli = self.cli
+
+        def pending(*args):
+            if args[:2] == ("agent", "wait"):
+                return dict(status="pending")
+            return cli(*args)
+
+        self.cli = pending
+        self.assertEqual(self.patrol(), 2)
+        self.cli = cli
+        started = previous + elapsed
+        self.now = started + 5000
+        with self.db:
+            self.db.execute("""update journal_items set turn_completed_at=?,
+                payload_json=json_set(payload_json,'$.body.startedAt',?) where item_id='tq'""",
+                            (self.now, started))
+        self.assertEqual(self.patrol(send=False), 0)
+        event, = [r for r in self.observations() if r.get("kind") == "reply"]
+        for row in (event, self.rows("attempts")[0]):
+            self.assertEqual((row["result"], row["timing"]), ("sent", expected))
+
+    def test_timing_claude_at_expiry(self):
+        self.check_timing("claude", 55, 3600000, "on_time")
+
+    def test_timing_codex_after_expiry(self):
+        self.check_timing("codex", 20, 1800001, "late")
+
+    def test_timing_unlisted_harness(self):
+        self.check_timing("future", 55, 3599999, "on_time")
+
     def test_real_completion_clock(self):
         # Orca stores Unix milliseconds in a REAL column.
         with self.db:

@@ -445,6 +445,19 @@ JSONL
 
 送信日ごとに `session_id`・`epoch`・`updated_ms` で `attempts` と `decisions`（と `stage1.jsonl`）を突き合わせ、操作 ID から Orca の `journal_submission_attempts.message_id` を介して `sends` の入力 ID と送信時刻を引きます。再観測を送信件数に加えません。未確定は別に数えます。
 
+日次・週次の報告では、送信を予約した UTC 日（`quota_day`）で期間を指定します。`:start_day` と `:end_day` に開始日と終了翌日を `YYYY-MM-DD` で渡します。旧台帳の未記録行（`NULL`）を除き、未確定の試行は分けて数えます。
+
+```sql
+SELECT timing, result IN ('pending', 'unknown') AS pending, count(*) AS attempts_count
+FROM attempts
+WHERE timing IS NOT NULL
+  AND quota_day >= unixepoch(:start_day) / 86400
+  AND quota_day < unixepoch(:end_day) / 86400
+GROUP BY timing, pending;
+```
+
+`timing` は CLI の配送結果（`delivery`）と独立です。送信直前に確認した前回の完了（`previous_completed_ms`）から、起こしの turn の実際の開始（`startedAt`）までが Codex は30分以内、ほかは60分以内なら `on_time`、超過なら `late` です。時刻が欠ける場合や前後が逆の場合は `unknown` とします。未確定の間も `unknown` で、照合後に更新します。
+
 入力途中の下書きや待ち行列は検出を保証できません。`--now` を付けない通常送信でも最終確認後の入力や役割変更は起き得ます。次の条件を事後にも確認し、該当すれば `send` を `false` にして台帳を残し、未確定の照会を続けます。
 
 1件でも止めるもの：
