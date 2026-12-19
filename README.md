@@ -13,8 +13,7 @@ Orca のローカルの全 chat を5分ごとに巡回し、条件を満たす�
 | `keeper.py` | 本体。既定は1回の起動で1巡だけ巡回して終了する。`--daemon` を付けると常駐し、壁時計の5分ごとに巡回する。標準ライブラリだけを使う |
 | `measure_codex.py` | Codex chat の自然利用を手動で集計する独立したスクリプト |
 | `test_measure_codex.py` | 合成記録による手動集計と巡回の非送信の試験 |
-| `test_cost.py` | 合成記録による週次費用・停止・再開の試験 |
-| `com.chemitaro.cache-keeper.cost.plist.template` | 週次費用を毎時確認する別ジョブ |
+| `test_cost.py` | 合成記録による旧予約の週次費用・停止・再開の試験 |
 | `test_keeper.py` | 合成のデータベースと偽の Orca CLI を使う試験 |
 | `test_prefix_change.py`、`test_chat_send.py` | 完了時計、共通の送信条件、応答記録の試験 |
 | `test_schedule.py` | 仮想の時計、偽の CLI、合成のデータベースを使う、常駐・CLI の上限・判断の一括保存・巡回の記録の試験 |
@@ -63,8 +62,25 @@ Codex は従来の30分を想定した窓を維持します。窓表 `WINDOWS` �
 
 Google AI Pro の Antigravity は送信で利用枠を消費します。Orca から使用量を取得できず、キャッシュの命中や便益は測れません。旧版だけの保留理由は `prefix_changed`、`prefix_unknown`、`api_unknown`、`api_expired` です。新規送信では Claude の先頭・API 呼び出し検査、Codex の持ち主照会・rollout 読み取り・利用通知検査を行いません。費用や命中率から新しい自動停止を作りません。
 
-旧台帳の未解除の費用停止と `codex_cache_streak` は全 chat を止めます。解除は原因を調査し `send=false` を明記してから、費用は `--resume-cost YYYY-MM-DD`（Codex は `--cost-provider codex` も指定）、連続失敗は `--resume-codex-cache SEQ` を設定ファイルとともに指定します。週次ジョブの外部記録の参照は旧予約の集計だけです。
+旧台帳の未解除の費用停止と `codex_cache_streak` は全 chat を止めます。解除は原因を調査し `send=false` を明記してから、費用は `--resume-cost YYYY-MM-DD`（Codex は `--cost-provider codex` も指定）、連続失敗は `--resume-codex-cache SEQ` を設定ファイルとともに指定します（後述の「旧台帳の費用停止の解除」）。週次費用を定期実行する別ジョブは廃止しました。
 
+### 旧台帳の費用停止の解除
+
+旧予約に対する停止だけを解除します。週次費用の別ジョブは廃止しましたが、旧台帳に残る未解除の停止は全 chat を止め続けます。Codex の費用は `--cost-provider codex` も指定します。
+
+設定に `"send": false` を明記し、進行中の巡回終了を確認します。原因、対策、再開判断を記録し、次の SQL が返す最古の未解除の週初日だけを指定します。Codex は `provider='codex'` に読み替えます。日付は例です。
+
+```sh
+sqlite3 -readonly "$HOME/.local/state/cache-keeper/keeper.sqlite3" <<'SQL'
+SELECT date(week/1000,'unixepoch'),stop FROM cost_weeks WHERE provider='claude' AND stop IS NOT NULL AND resumed_ms IS NULL ORDER BY week;
+SQL
+```
+
+```sh
+python3 -IB keeper.py --config "$HOME/.config/cache-keeper/config.json" --resume-cost 2026-12-14
+```
+
+終了値0なら解除時刻を確認します。失敗時は設定・日付・巡回との競合を確認してください。別の停止が残っていないことを SQL で確かめてから送信設定を戻します。未決着の行は残し、該当会話の `receipt_unknown` は維持します。他の会話は再開できます。過去の欠測は残ります。
 
 ## Codex の手動測定
 
@@ -235,7 +251,7 @@ SQL
 
 | 引数 | 省略したとき | 指定したとき |
 |---|---|---|
-| `--weekly-cost` | 集計しない | 週次費用を判定・再表示する。送信しない |
+| `--weekly-cost` | 集計しない | 旧予約の週次費用を手動で判定・再表示する。送信しない（定期実行の別ジョブは廃止） |
 | `--resume-cost YYYY-MM-DD` | 解除しない | 最古の停止を解除する。明示した設定で送信無効が必要 |
 | `--daemon` | 1巡して終了する | 常駐し、5分ごとの予定で巡回する |
 | `--orca-cli` | `/Applications/Orca.app/Contents/Resources/bin/orca` | その実行ファイルを使う |
@@ -355,102 +371,11 @@ launchctl print gui/$(id -u)/com.chemitaro.cache-keeper
 
 `launchctl print` の `state = running` と、次の予定から `schedule.jsonl` に `start` と `finish` が追記されることで常駐を確かめます。常駐は予定の間も待機して動き続けるので、待機中も `running` のままです。
 
-### 5. 旧予約がある場合だけ週次費用のジョブを登録する
-
-先に旧版の送信を止め、未確定の照会を済ませます。旧版と併用しません。新版も `send=false` のまま巡回を一度完了させ、台帳を準備します。初期化は巡回だけが行います。以下はリポジトリ直下で既定の場所を使う例です。常駐版と同じ Python を使い、個別の設定や `--state-dir`、`--orca-dir`、`--claude-dir` を使う場合は、生成時の引数と手動実行の両方を常駐版にそろえてください。
-
-<!-- cost-install -->
-```sh
-(
-set -eu
-label=com.chemitaro.cache-keeper.cost
-domain=gui/$(id -u)
-generated="$HOME/.config/cache-keeper/$label.plist"
-dest="$HOME/Library/LaunchAgents/$label.plist"
-test ! -e "$dest" && test ! -L "$dest" || exit 1
-if launchctl print "$domain/$label" >/dev/null 2>&1; then exit 1; fi
-python3 -IB - "$generated" <<'PY'
-import json, plistlib, sys
-from pathlib import Path
-out = Path(sys.argv[1])
-config = out.parent / "config.json"
-keeper = Path.cwd().resolve() / "keeper.py"
-if sys.version_info < (3, 10) or not keeper.is_file() or json.loads(config.read_text()).get("send") is not False:
-    sys.exit("Python と本体、送信停止を確認してください")
-job = plistlib.loads(Path(out.name + ".template").read_bytes())
-paths = {"__PYTHON__": sys.executable, "__KEEPER__": str(keeper), "__CONFIG__": str(config)}
-job["ProgramArguments"] = [paths.get(a, a) for a in job["ProgramArguments"]]
-with out.open("xb") as f:
-    plistlib.dump(job, f)
-PY
-plutil -lint "$generated"
-mkdir -p "$HOME/Library/LaunchAgents"
-install -m 644 "$generated" "$dest"
-launchctl bootstrap "$domain" "$dest"
-launchctl print "$domain/$label"
-)
-```
-
-このジョブはログイン時と3600秒ごとに一度だけ動きます。常時 running である必要はありません。スリープ中や実行中に機会を逃した場合は次の起動で追いつきます。登録後は実行回数と最終終了値を確認し、次の手動実行の JSON と台帳を照合します。毎週月曜01:05 UTC 以降の最初の実行後にも確認します。
-
-```sh
-launchctl print gui/$(id -u)/com.chemitaro.cache-keeper.cost
-python3 -IB keeper.py --config "$HOME/.config/cache-keeper/config.json" --weekly-cost
-sqlite3 -readonly "$HOME/.local/state/cache-keeper/keeper.sqlite3" <<'SQL'
-SELECT report FROM cost_weeks WHERE provider='claude' AND status!='open' ORDER BY week DESC LIMIT 4;
-SELECT week,cost_late FROM cost_weeks WHERE provider='claude' AND cost_late IS NOT NULL ORDER BY week DESC;
-SELECT week FROM cost_weeks WHERE provider='claude' AND status='open' ORDER BY week LIMIT 1;
-SELECT date(week/1000,'unixepoch'),stop FROM cost_weeks WHERE provider='claude' AND stop IS NOT NULL AND resumed_ms IS NULL ORDER BY week;
-SQL
-```
-
-- UTC 月曜0時に終了して65分経った最古の未集計週を各提供元につき一回に一週ずつ処理します。対象がなければ直近の終了週を再表示します。空週は `empty` で0対0です。初回予約週は部分週です。予約前の旧行は遡って計上しません。
-- 終了値0は `under`、`equal`、`empty` です。同額なら継続を手動で判断し、止めるなら設定を false にします。終了値2で JSON があれば `over`（超過）か `unknown`（欠測）です。JSON のない2は引数を確認します。64なら設定、1なら参照先・権限を修正します。75は競合か観測待ちなので次回を待ちます。
-- 超過は `cost_over`、同一提供元で連続する2暦週の欠測は `cost_unknown_streak` で、新しい予約を止めます。空週は連続を切ります。単発欠測や未集計では送り続けます。既存の配送は取り消せません。強制指定や再起動でも停止は残ります。
-- 週末から24時間以上 open なら巡回が最古の週に一度だけ `cost_late`（初回検知時刻）を記録します。期限どおりの観測待ちでも検知し得ます。標準エラーは保存されるとは限らないので上記 SQL で確認してください。未集計の間は超過を検出できません。登録・終了値を確認し、期限を過ぎた open がなくなるまで手動実行を繰り返します。古い形式で UUID を特定できない場合など、連続欠測の原因は[評価手引き](docs/evaluation.md#週次費用の読み方)に沿って調べます。
-
-#### 停止後の再開
-
-旧予約に対する停止だけを解除します。Codex の費用は `--cost-provider codex` も指定します。
-
-設定に `"send": false` を明記し、進行中の巡回終了を確認します。原因、対策、再開判断を記録し、上の SQL が返す最古の未解除の週初日だけを指定します。日付は例です。
-
-```sh
-python3 -IB keeper.py --config "$HOME/.config/cache-keeper/config.json" --resume-cost 2026-12-14
-```
-
-終了値0なら解除時刻を確認します。失敗時は設定・日付・巡回との競合を確認してください。別の停止が残っていないことを SQL で確かめてから送信設定を戻します。未決着の行は残し、該当会話の `receipt_unknown` は維持します。他の会話は再開できます。過去の欠測は残ります。
-
-#### 両ジョブの更新・撤回
-
-送信を無効にして巡回終了を確認し、両方を登録した場合は以下で個別に解除します。エラー時は登録と配置の状態を確認し、解除済みのラベルに重ねて操作しません。退避先を控え、台帳と報告を保全します。
-
-<!-- cost-remove -->
-```sh
-(
-set -eu
-domain=gui/$(id -u)
-dir="$HOME/.config/cache-keeper"
-backup=$(mktemp -d "$dir/jobs.XXXXXX")
-echo "$backup"
-for label in com.chemitaro.cache-keeper com.chemitaro.cache-keeper.cost; do
-  launchctl bootout "$domain/$label"
-  if launchctl print "$domain/$label" >/dev/null 2>&1; then exit 1; fi
-  mv "$HOME/Library/LaunchAgents/$label.plist" "$backup/$label.plist"
-  mv "$dir/$label.plist" "$backup/$label.generated.plist"
-done
-)
-```
-
-更新後は手順3〜5で再登録します。旧版に戻すときは週次の停止が効かないため、旧版での送信は無効のままにします。
-
-### 6. 送信を有効にする
+### 5. 送信を有効にする
 
 観測の結果と送信記録の読み手を確認し、[全 chat の有効化](#全-chat-の有効化)に従います。
 
 ## 停止
-
-週次ジョブも登録済みなら、完全停止と更新には上の「両ジョブの更新・撤回」を使います。以下の解除例は常駐だけの場合です。
 
 停止は二段階です。どちらでも台帳、`stage1.jsonl`、`schedule.jsonl` は消しません。すでに送った定型文や、送信中のものは取り消せません。
 
@@ -605,7 +530,7 @@ tail -n 3 ~/.local/state/cache-keeper/stage1.jsonl
 
 ### 9. 送信の再開を判断する
 
-旧予約がある場合だけ「導入」の5で週次ジョブを登録します。観測に問題がなく、未確定の送信の照会が終わり（`exit_code` が `2` でない）、送信記録の読み手が動いていることを確かめてから、設定の `send` を `true` に戻します。窓の時計の違う版をまたぐときは、「完了時計の版への切替と戻し」の再開の条件もそろえます。次の巡回から送信します。判断できなければ観測のまま続けるか、次の「旧版へ戻す」に従います。
+観測に問題がなく、未確定の送信の照会が終わり（`exit_code` が `2` でない）、送信記録の読み手が動いていることを確かめてから、設定の `send` を `true` に戻します。窓の時計の違う版をまたぐときは、「完了時計の版への切替と戻し」の再開の条件もそろえます。次の巡回から送信します。判断できなければ観測のまま続けるか、次の「旧版へ戻す」に従います。
 
 ## 旧版へ戻す
 
