@@ -354,6 +354,9 @@ class Patrol(TickFixture):
 
         def command(args, **kwargs):
             self.assertEqual(args[0], str(self.root / "fake-cli"))
+            if args[1:3] == ["agent", "send"]:
+                self.calls.append(tuple(args[1:-3]))
+                raise subprocess.TimeoutExpired(args, 1)
             data = self.cli(*args[1:-3])
             return subprocess.CompletedProcess(args, 0, json.dumps(dict(ok=True, result=data)))
 
@@ -366,15 +369,22 @@ class Patrol(TickFixture):
         for enabled in (True, False):
             config.write_text(json.dumps(dict(self.options, send=enabled, owner_log_ready=False)))
             for mode in ([], ["--daemon"]):
+                self.calls.clear()
+                self.state = self.root / f"state-{enabled}-{len(mode)}"
+                argv[argv.index("--state-dir") + 1] = str(self.state)
                 self.now = due - 1
                 with patch.object(sys, "argv", argv + mode), patch("time.sleep", wait), \
                         patch("time.time_ns", lambda: self.now * 1000000), \
                         patch("subprocess.run", command):
-                    self.assertEqual(keeper.main(), 0)
-                self.assert_empty()
-        self.assertEqual([(r["provider"], r["action"], r["result"]) for r in self.observations()],
-                         [("antigravity", "wake", "observe")] * 4)
-        self.assertEqual(len(self.rows()), 4)
+                    self.assertEqual(keeper.main(), 2 if enabled and not mode else 0)
+                row, = self.observations()
+                self.assertEqual((row["provider"], row["action"], row["result"]),
+                                 ("antigravity", "wake", "unknown" if enabled else "observe"))
+                if enabled:
+                    self.assertEqual(len(self.rows("attempts")), 1)
+                else:
+                    self.assert_empty()
+                self.assertEqual(sum(c[:2] == ("agent", "send") for c in self.calls), int(enabled))
 
     def test_provider_changes_at_recheck(self):
         self.agent["agent"] = "claude"
@@ -421,4 +431,4 @@ class Patrol(TickFixture):
     def test_legacy_verified_still_loads(self):
         config = self.root / "config.json"
         config.write_text(json.dumps(dict(self.options, verified=["claude", "antigravity"])))
-        self.assertIn("antigravity", keeper.load_config(config)["verified"])
+        self.assertNotIn("verified", keeper.load_config(config))

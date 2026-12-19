@@ -182,14 +182,13 @@ class Readme(unittest.TestCase):
                  "`unsafe_c`", "`recent_input`"]
         positions = [rules.index(token) for token in order]
         self.assertEqual(positions, sorted(positions))
-        for phrase in ("最新の完了ターン", "Codex は c の18分以上24分未満", "Antigravity は c"):
+        for phrase in ("最新の完了ターン", "Codex は c の18分以上24分未満", "それ以外は c の53分以上59分未満"):
             self.assertIn(phrase, rules)
 
     def test_settings_name_the_clock(self):
         settings = section(self.text, "## 設定")
         for key in ("`start`", "`end`"):
-            line = next(l for l in settings.splitlines() if l.startswith("| " + key))
-            self.assertIn("共通の完了から", line)
+            self.assertNotIn("| " + key, settings)
 
     def test_records_and_ledger(self):
         records = section(self.text, "## 記録")
@@ -203,8 +202,9 @@ class Readme(unittest.TestCase):
 
     def test_hold_reasons_and_limits(self):
         policy = section(self.text, "## 全 chat の有効化")
-        for needle in ("`verified`", "`codex_send`", "`prefix_recheck`", "旧台帳", "利用枠"):
-            self.assertIn(needle, policy)
+        for key in ("verified", "codex_send", "prefix_recheck", "owner_log_ready"):
+            self.assertNotIn(key, self.text)
+        self.assertIn("利用枠", policy)
 
     def test_resume_cost(self):
         cost = section(self.text, "## 費用")

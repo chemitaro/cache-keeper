@@ -43,8 +43,8 @@ class Costs(unittest.TestCase):
                 self.assertEqual(k.compact_costs(*groups), (None, None, None, "cost_unknown"))
 
 
-HOLDS = ("prefix_changed prefix_unknown api_expired api_unknown daily_limit cost_over "
-         "cost_unknown_streak cost_clock role_changed role_unknown worker_unknown "
+HOLDS = ("prefix_changed prefix_unknown api_expired api_unknown daily_limit "
+         "day_changed role_changed role_unknown worker_unknown "
          "dispatch_unknown recent_input input_unknown work_unknown").split()
 
 
@@ -156,7 +156,7 @@ class Evaluation(unittest.TestCase):
                                  ["ineligible"])
         for trigger in HOLDS + ["unsafe_c", "limit", "expired"]:
             allowed = trigger in ("prefix_changed", "prefix_unknown", "api_expired", "api_unknown",
-                                  "daily_limit", "cost_over", "cost_unknown_streak", "limit", "expired")
+                                  "daily_limit", "limit", "expired")
             self.assertEqual(self.evaluate(trigger, home=True)["candidate"], allowed, trigger)
 
 
@@ -195,9 +195,6 @@ class Observation(fixture.TickFixture):
                         log.executemany("""insert into attempts
                             (session_id,epoch,updated_ms,result,quota_day) values (?,'old',?,'sent',?)""",
                                         [(fixture.SID, i, self.now // k.DAY_MS) for i in range(24)])
-                    if scenario == "cost_over":
-                        log.execute("""insert into cost_weeks(provider,week,reservations,status,stop)
-                                       values ('claude',0,1,'over','cost_over')""")
                     if scenario == "pending":
                         log.execute("""insert into attempts(session_id,epoch,updated_ms,result,request)
                                        values (?,?,1,'pending','old')""", (fixture.SID, fixture.EPOCH))
@@ -244,7 +241,7 @@ class Observation(fixture.TickFixture):
                 reasons=["typing_unknown", "queue_unknown", "cost_unknown"]), None])
 
     def test_holds_and_pending(self):
-        for scenario in ("daily_limit", "cost_over", "pending"):
+        for scenario in ("daily_limit", "pending"):
             for codes, rows, extras in self.compare(scenario):
                 if scenario == "pending":
                     self.assertEqual((codes, extras), ([2], [None]))

@@ -90,9 +90,9 @@ class Patrol(PrefixFixture):
                     self.agent["updatedAt"] = self.now - 41 * 60000
                     self.tick(start=start, end=end, always=[SID])
                     row = self.observations()[-1]
-                    inside = start * 60000 <= elapsed < end * 60000
+                    inside = 53 * 60000 <= elapsed < 59 * 60000
                     self.assertEqual(row["window_in_range"], inside)
-                    outside = "none" if elapsed < start * 60000 else "cold"
+                    outside = "none" if elapsed < 53 * 60000 else "cold"
                     self.assertEqual(row["effective"], "wake" if inside else outside)
                     self.assertEqual(row["control"], "always" if inside else None)
         self.now = UPDATED + 41 * 60000

@@ -1,9 +1,6 @@
 {
   "send": false,
   "compact_observe": false,
-  "owner_log_ready": false,
-  "start": 53,
-  "end": 59,
   "idle": 180,
   "message": "[見張り番] 定期連絡です。作業せず NO_REPLY だけで答えてください。",
   "always": [],

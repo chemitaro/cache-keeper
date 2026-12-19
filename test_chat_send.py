@@ -1,12 +1,24 @@
 """Orca chat policy, independent of model and harness."""
 import json
 import sqlite3
+import subprocess
+import sys
 
 import keeper as k
 from test_keeper import EPOCH, NOW, SID, TickFixture
 
 
 class ChatSend(TickFixture):
+    def test_retired_commands_are_rejected(self):
+        for option in ("--weekly-cost", "--resume-cost=2030-01-07", "--resume-codex-cache=1",
+                       "--cost-provider=codex"):
+            with self.subTest(option=option):
+                result = subprocess.run(
+                    [sys.executable, "-IB", k.__file__, "--state-dir", str(self.state),
+                     "--orca-dir", str(self.root), option], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("unrecognized arguments", result.stderr)
+
     def test_all_chats_ignore_legacy_gates(self):
         self.agents.clear()
         for provider, age in (("claude", 55), ("codex", 20), ("antigravity", 55), ("dsh", 55),
@@ -20,8 +32,8 @@ class ChatSend(TickFixture):
                     root,hidden,?,payload_json,sequence from journal_items where session_id=?""",
                                 (provider, NOW - age * 60000, SID))
         config = self.root / "config.json"
-        config.write_text(json.dumps(dict(send=True, owner_log_ready=True, verified=[],
-                                          codex_send=False, prefix_recheck=True)))
+        config.write_text(json.dumps(dict(send=True, owner_log_ready=False, verified=None, start=1, end=2,
+                                          codex_send=1, prefix_recheck="old")))
 
         def lost(*args):
             if args[:2] == ("agent", "send"):
@@ -71,37 +83,25 @@ class ChatSend(TickFixture):
             self.assertEqual((row["reply"], row["turn_started_ms"], row["turn_completed_ms"],
                               row["result"]), ("no_reply", NOW - 4000, NOW, "sent"))
 
-    def test_legacy_stops_apply_to_other_harnesses_until_resumed(self):
+    def test_legacy_stops_are_preserved_and_ignored(self):
         self.agent.update(agent="antigravity")
         self.tick()
-        config = self.root / "config.json"
         path = self.state / "keeper.sqlite3"
         with sqlite3.connect(path) as log:
             log.execute("""insert into codex_wakes(session_id,epoch,updated_ms,seq,state,stop)
                            values('old','old',1,1,'miss','codex_cache_streak')""")
             log.execute("""insert into cost_weeks(provider,week,reservations,status,stop)
                            values('claude',0,1,'over','cost_over')""")
-        self.tick(send=True, owner_log_ready=True)
-        self.assertEqual(self.rows()[-1]["reason"], "codex_cache_streak")
-        from types import SimpleNamespace
-        args = SimpleNamespace(config=config, resume_codex_cache=1)
-        config.write_text('{"send":true,"codex_send":false}')
-        with self.assertRaises(ValueError):
-            k.resume_codex(args, path)
-        config.write_text('{"send":false}')
-        self.assertEqual(k.resume_codex(args, path), 0)
-        self.tick(send=True, owner_log_ready=True)
-        self.assertEqual(self.rows()[-1]["reason"], "cost_over")
-        self.assertFalse(self.rows("attempts"))
-
-    def test_weekly_snapshot_excludes_new_reservations_in_same_chat(self):
-        self.tick()
-        week = k.week_start(NOW)
-        with sqlite3.connect(self.state / "keeper.sqlite3") as log:
             log.execute("""insert into cost_weeks(provider,week,reservations,status)
-                           values('claude',?,1,'open')""", (week,))
-            for flag in (0, 1):
-                log.execute("""insert into attempts(session_id,epoch,updated_ms,result,
-                    provider,cost_ms,cost_done_ms,orca_only) values(?,?,?,'sent','claude',?,?,?)""",
-                            (SID, EPOCH, NOW+flag, NOW+flag, NOW+flag, flag))
-            self.assertEqual([r["updated_ms"] for r in k.cost_snapshot(log, week)[3]], [NOW])
+                           values('codex',0,1,'open')""")
+        before = self.rows("cost_weeks"), self.rows("codex_wakes")
+
+        def lost(*args):
+            if args[:2] == ("agent", "send"):
+                raise TimeoutError
+            return TickFixture.cli(self, *args)
+
+        self.cli = lost
+        self.assertEqual(self.tick(send=True), 2)
+        self.assertEqual(len(self.rows("attempts")), 1)
+        self.assertEqual((self.rows("cost_weeks"), self.rows("codex_wakes")), before)

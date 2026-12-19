@@ -400,7 +400,7 @@ class Tick(TickFixture):
         self.tick(**opts)
         attempt, = self.rows("attempts")
         self.assertEqual((attempt["cost_ms"], attempt["cost_done_ms"], attempt["cost_anchor"]),
-                         (NOW, NOW, "turn:initial"))
+                         (None, None, None))
         self.assertFalse(self.rows("cost_weeks"))
         self.assertEqual(
             self.rows("sends"),
@@ -447,14 +447,11 @@ class Tick(TickFixture):
         self.assertEqual(self.rows("attempts"), [])
 
     def test_recheck_and_gate(self):
-        self.tick(send=True, verified=["claude"])
         self.tick(send=False, owner_log_ready=True)
         self.agent["agent"] = "codex"
         self.tick(send=True, owner_log_ready=True, verified=["codex"])
         self.assertEqual(self.observations()[-1]["action"], "cold")
         self.assertFalse(self.rows("attempts"))
-        self.agent["agent"] = "antigravity"
-        self.tick(send=True, owner_log_ready=False, verified=["antigravity"])
         self.agent["agent"] = "claude"
         count = 0
 
@@ -489,14 +486,10 @@ class Tick(TickFixture):
 
     def test_configured_end_and_last_safe_minute(self):
         path = self.root / "config.json"
-        for end in [53, 60, True, 58.5]:
-            path.write_text(json.dumps(dict(end=end)))
-            with self.assertRaises(ValueError):
-                k.load_config(path)
-        path.write_text('{"end":58}')
+        path.write_text('{"start":54,"end":58}')
         self.now = UPDATED + 58 * 60000
         self.tick(**k.load_config(path))
-        self.assertEqual(self.rows()[-1]["reason"], "outside_window")
+        self.assertTrue(self.observations()[-1]["window_in_range"])
 
         def timeout(*args):
             if args[:2] == ("agent", "send"):
@@ -609,7 +602,7 @@ class Tick(TickFixture):
                 k.roles(self.org, {}, self.agent, chat)
                 chat.pulse = pulse
                 self.assertTrue(chat.finished)
-                self.assertEqual(k.controls(chat, k.decide(chat), {})[1], expected)
+                self.assertEqual(k.controls(chat, k.decide(chat), (53, 59))[1], expected)
         for role in ("open", "bot", "former", "chat"):
             for minutes, action in [(179.99, "wake"), (180, "sleep"), (180.01, "sleep")]:
                 chat = k.Chat(SID, "done", 55, role=role, work=minutes)
@@ -790,7 +783,7 @@ class Tick(TickFixture):
         folder = Path(k.__file__).parent
         cfg = k.load_config(folder / "config.example.json")
         self.assertFalse(cfg["send"])
-        self.assertFalse(cfg["owner_log_ready"])
+        self.assertNotIn("owner_log_ready", cfg)
         self.assertNotIn("verified", cfg)
         job = plistlib.loads(
             (folder / "com.chemitaro.cache-keeper.plist.template").read_bytes()
@@ -1222,9 +1215,8 @@ class DailyLimit(TickFixture):
         self.legacy(24)
         with sqlite3.connect(self.path) as db:
             db.execute("update attempts set result='sent'")
-        for override in (dict(send=False), dict(owner_log_ready=False)):
-            self.assertEqual(self.tick(**{**ENABLED, **override}), 0)
-            self.assertEqual(self.rows()[-1]["reason"], "recent")
+        self.assertEqual(self.tick(send=False), 0)
+        self.assertEqual(self.rows()[-1]["reason"], "recent")
         for provider in ("codex", "antigravity"):
             self.agent["agent"] = provider
             self.assertEqual(self.tick(**ENABLED), 0)
@@ -1668,7 +1660,7 @@ class Main(TickFixture):
         self.assertEqual(self.invoke("--state-dir", state), 0)
         self.assertEqual(
             {p.name for p in state.iterdir()},
-            {"keeper.sqlite3", "tick.lock", "codex.lock", "stage1.jsonl"},
+            {"keeper.sqlite3", "tick.lock", "stage1.jsonl"},
         )
         self.assertFalse(self.default_state.exists())
 
@@ -1783,8 +1775,6 @@ class Distribution(unittest.TestCase):
             "--orca-dir",
             "--state-dir",
             "--config",
-            "owner_log_ready",
-            "verified",
             "stage1.jsonl",
             "keeper.sqlite3",
             "user_version",
