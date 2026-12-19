@@ -6,6 +6,10 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 
 常駐の `schedule.jsonl` で、長かった巡回の `finish` にある `timing` を見ます。旧版や計測障害でこの項目がない回は未計測です。下の比較スクリプトはこの項目を使わず、新旧が混ざっても同じ基準で集計します。
 
+常駐では主巡回の `finish.codex_submitted` が専用スレッドに渡す予定の候補数です。0 は配信確認だけを表します。後続の `finish.codex_offpath` のうち、内側の `scheduled_ms` と `tick_ms` が元の巡回と一致するものを探します。完了後に一度だけ付き、終了や再起動で未回収なら欠測です。起動できなかった場合は終了値1、呼び出し0です。
+
+`codex_offpath` の `duration_ms`、`exit_code`、`cli_calls`、`cli_ms`、`retries`、`budget_exhausted`（0か1）、`timing` は専用側の分です。主巡回の `timing` で照合回数が0でも、専用側の同名区間を確認します。CLI の上限は元の巡回と共有します。並行区間のプロセス CPU 時間は重なるので合算できません。計測失敗時はその側の `timing` が欠けます。
+
 各区間の `count` は処理に入った回数で、早期終了や失敗、送信直前の再検査も含みます。`total_ms` は経過時間の合計、`max_ms` は最長の1回です。例えば `turns` が200回で合計40,000 ms、最大35,000 ms なら、1回に時間が集中しています。未実行は3項目とも0です。合計と最大はそれぞれ集計後にミリ秒未満を切り捨てます。
 
 | 区間 | 対象 |
@@ -40,6 +44,21 @@ Codex の確認に時間がかかったら、以下の接頭辞と処理名を�
 - `stage1.jsonl` と SQLite の台帳は別々に書きます。異常終了した巡回（終了値 `1` など）があれば、件数と末尾の行が完全かを確かめます。常駐の巡回は判断を最大32件ずつまとめて確定するので、強制終了ではその分の行が欠けることがあります。
 - `schedule.jsonl` は常駐だけが書き、手動の実行や旧版は書きません。
 - 記録や CLI の出力は外部に配布しません。
+
+### 遅れて確定する Codex の判断
+
+`stage1.jsonl` は後続の巡回が先に書かれることがあります。`tick_ms` と `at_ms` で観測順を確かめます。`codex_busy` は前の組の処理中か排他競合、`codex_late` は期限切れ、`codex_cancelled` は中止で、いずれも結果は `observe` です。`codex_not_sent` は予約後の未送信で結果は `not_sent` です。4理由とも窓内の保留に数えます。
+
+確認中の仮行は台帳だけに残ります。次の照会で、未確定の観測や予約後の未送信を調べます。強制終了で残った仮行は再開されず、確定済みでもログ追記前の停止で欠測し得ます。実際の送信は `attempts` と `sends` を照合します。受付情報の欠落だけでは未送信と判断できません。
+
+```sh
+sqlite3 -readonly "$HOME/.local/state/cache-keeper/keeper.sqlite3" <<'SQL'
+SELECT d.rowid,d.at_ms,d.reason,d.result,a.cost_ms,a.result,w.state
+FROM decisions d LEFT JOIN attempts a USING(session_id,epoch,updated_ms)
+LEFT JOIN codex_wakes w USING(session_id,epoch,updated_ms)
+WHERE d.reason IN ('codex_checking','codex_not_sent') ORDER BY d.rowid;
+SQL
+```
 
 ## stage1.jsonl の項目
 
@@ -139,6 +158,7 @@ end_min = float(os.environ.get("END", 59))
 HOLDS = ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit",
          "worker_unknown", "dispatch_unknown", "role_unknown", "role_changed",
          "recent_input", "input_unknown", "codex_pending", "codex_cache_streak",
+         "codex_busy", "codex_late", "codex_cancelled", "codex_not_sent",
          "codex_evidence", "cost_over", "cost_unknown_streak", "cost_clock")
 spells = collections.defaultdict(set)
 windows = collections.defaultdict(set)
@@ -312,6 +332,7 @@ for r in decisions:
     held = r.get("reason") in ("prefix_changed", "prefix_unknown", "api_unknown", "api_expired", "daily_limit",
          "worker_unknown", "dispatch_unknown", "role_unknown", "role_changed",
          "recent_input", "input_unknown", "codex_pending", "codex_cache_streak",
+         "codex_busy", "codex_late", "codex_cancelled", "codex_not_sent",
          "codex_evidence", "cost_over", "cost_unknown_streak", "cost_clock")
     lower, upper = (18, 24) if key[0] == "codex" and key[3] == "completed" else (start_min, end_min)
     windows[key].add("pre" if age < lower else "post" if age >= upper
@@ -483,7 +504,7 @@ JSONL
 
 [README の導入手順](../README.md#5-週次費用のジョブを登録する)に従い、別ジョブの最終終了値、手動の `--weekly-cost`、台帳の報告と停止行を毎週照合します。巡回の記録を集計した前節の数値とは別です。提供元別に予約時刻で UTC 月曜0時から翌月曜0時未満までをまとめます。初回の予約週は `partial=true` で、導入前の予約は含みません。
 
-- `reservations` は日次枠を使った件数です。`measured` は配送を対応付けた件数、`undelivered` は未配送を確認できた件数、`unknown` は比較できない件数です。`race` や `failed` でも専用の完了ターンがあれば数えます。非 queued の操作で終端まで新しい入力・要求・応答がなく、遅延配送や未対応の記録もないと確認できたものだけをゼロにします。日次の枠は返しません。
+- `reservations` は日次枠を使った件数です。`measured` は配送を対応付けた件数、`undelivered` は未配送を確認できた件数、`unknown` は比較できない件数です。`race` や `failed` でも専用の完了ターンがあれば数えます。予約直後の検査で送信を始めず、台帳の `not_sent` と `undelivered` と送信識別子の欠落が一致した回も未配送に含めます。送信を試みた回は、非 queued の操作で終端まで新しい入力・要求・応答がなく、遅延配送や未対応の記録もないと確認できたものだけをゼロにします。日次の枠は返しません。
 - `wake` は起こしの全要求の換算額で、`tokens` は Claude ではモデルごとに通常入力、5分作成、1時間作成、読取、出力の順です。`saved` は防げたと仮定した再読の換算額です。ともに1単位は10⁻⁸米ドル相当です。[固定単価と算例](specs/cost/design.md#d3-比較の単位と反実仮想)で検算します。契約上の請求額は別に確認します。
 - `chains` は連なりの数です。Claude では前の実利用の最後の要求から次の実利用の最初の要求まで60分以上、各隣接差は60分未満で、モデルも同じ場合に限り、既存部分と各読取の最小量を `saved_tokens` に一度足します。圧縮や失効、期限内利用なしでは便益ゼロです。同じ先頭が続く仮定で通常入力と読取の単価差を使うため、共有や先頭の置換で過大にも過小にもなります。因果効果を証明できません。
 - `crossing` は週越し件数です。費用は各予約週、便益は最終の起こしの予約週に寄るので、先行週が超過しやすくなります。利用だけが翌週なら便益は旧週に残ります。

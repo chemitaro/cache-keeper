@@ -13,6 +13,8 @@ import stat
 import subprocess
 import sys
 import time
+import threading
+from copy import deepcopy
 from bisect import bisect_right
 from collections import Counter, defaultdict, OrderedDict
 from contextlib import ExitStack, closing, contextmanager
@@ -743,6 +745,9 @@ def api_hold(api, completed, now, updated, config):
 INSERT_DECISION = "insert into decisions values(?,?,?,?,?,?,?,?,?,?,?)"
 
 
+_stage_lock = threading.Lock()
+
+
 class Decisions:
     def __init__(self, log, records):
         self.log = log
@@ -757,7 +762,7 @@ class Decisions:
         with self.log:
             self.log.executemany(INSERT_DECISION, (row for row, _ in batch.values()))
         for _, line in batch.values():
-            with measured("stage1_flush"):
+            with measured("stage1_flush"), _stage_lock:
                 print(line, file=self.records, flush=True)
 
 
@@ -865,7 +870,7 @@ def compact_evaluation(trigger, chat, epoch, problem, control, config, input_age
 
 
 def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
-         scheduled_ms=None, tick_ms=None, settings_history=None, codex_dir=None):
+         scheduled_ms=None, tick_ms=None, settings_history=None, codex_dir=None, batch=None):
     if settings_history is None:
         settings_history = SettingsHistory()
     if not config.get("prefix_recheck", True):
@@ -877,6 +882,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
     with ExitStack() as stack:
         lock = stack.enter_context((state / "tick.lock").open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if batch is None:
+            stack.enter_context(codex_lock(state))
         log = stack.enter_context(closing(ledger(state / "keeper.sqlite3")))
         detect_late(log, tick_ms)
         detect_late(log, tick_ms, "codex")
@@ -900,7 +907,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
         budget = 10
         exit_code = 0
         pending = log.execute("""select session_id,epoch,updated_ms,request,op,delivery from attempts
-            where result='pending' or (result='unknown' and request is not null)""").fetchall()
+            where (result='pending' or (result='unknown' and request is not null))
+            and (? or provider<>'codex')""", (batch is None or not batch.busy,)).fetchall()
         for args in pending:
             try:
                 if args[4] is None:
@@ -913,7 +921,13 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
         codex_dir = codex_dir or Path.home() / ".codex"
         files = CodexFiles(codex_dir)
         if log.execute("select 1 from codex_wakes where state='pending'").fetchone():
-            resolve_codex(log, db, codex_dir, clock(), files)
+            if batch is None:
+                resolve_codex(log, db, codex_dir, clock(), files)
+            elif not batch.busy:
+                batch.resolve = True
+        if batch is not None:
+            batch.config = deepcopy(config)
+            counts = Counter(a.get("orcaSessionId") for a in agents["agents"])
         for a in agents["agents"]:
             if a["kind"] != "chat" or a["agent"] not in (
                 "claude",
@@ -927,6 +941,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 decisions.flush()
             updated = a.get("updatedAt")
             now = clock()
+            if batch and a["agent"] == "codex":
+                observed_ns = time.monotonic_ns()
             valid = type(updated) is int and 0 < updated <= now
             if not valid:
                 updated = None
@@ -1023,7 +1039,7 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
             if warning == "unavailable":
                 safety = "worker_unknown"
             check = {}
-            sending = False
+            sending = defer = False
             api = proof = None
             codex = a["agent"] == "codex"
             if effective == "wake" and safety == "ok" and a["agent"] == "claude":
@@ -1044,7 +1060,17 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 and a["agent"] in config.get("verified", [])
             ):
                 hold = cost_hold(log, now, a["agent"])
-                if codex:
+                if codex and batch is not None:
+                    hold = hold or codex_hold(log)
+                    if not hold or hold == "codex_pending":
+                        if counts[sid] != 1:
+                            hold = "codex_evidence"
+                        elif batch.busy:
+                            hold = "codex_busy"
+                        else:
+                            hold = None
+                            defer = True
+                elif codex:
                     hold = codex_hold(log) or hold
                     if not hold and budget:
                         try:
@@ -1055,6 +1081,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 if hold:
                     choice = Decision("none", hold)
                     effective = "none"
+                elif defer:
+                    pass
                 elif budget == 0:
                     result = "limit"
                 else:
@@ -1147,6 +1175,10 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                         trigger, chat, epoch, problem, control, config,
                         compact_input_age(db, sid, epoch, now),
                     )
+            if defer:
+                decisions.flush()
+                batch.observe(log, row, record, a, sid in bots, chat.latest, observed_ns)
+                continue
             line = json.dumps(record, allow_nan=False)
             if scheduled_ms is None:
                 print(line, file=records, flush=True)
@@ -1154,6 +1186,8 @@ def tick(root, state, config, cli, clock, claude_dir=None, claude_json=None, *,
                 decisions.pending[sid] = (row, line)
                 if sending or len(decisions.pending) == 32:
                     decisions.flush()
+        if batch is not None:
+            batch.budget = budget
         return exit_code
 
 
@@ -1401,6 +1435,86 @@ def input_hold(db, sid, epoch, now, send_ms):
     return hold
 
 
+@contextmanager
+def codex_lock(state, wait=False):
+    with (state / "codex.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+
+
+class SendGuard:
+    def __init__(self, path, config, root, state, clock, scheduled, judged, completed,
+                 stopping, expired, deadline=None, identity=None):
+        self.path, self.config, self.state = path, config, state
+        self.database = root / "agent-session-domain.db"
+        self.identity = identity or self.database.stat()
+        self.reversed = False
+        self.clock, self.stopping, self.expired = clock, stopping, expired
+        self.judged = self.last = judged
+        self.until = min(scheduled + INTERVAL_MS, completed + 24*MINUTE)
+        self.deadline = deadline if deadline is not None else (
+            time.monotonic_ns() + (self.until - judged)*1_000_000)
+
+    def read_clock(self):
+        now = self.clock()
+        self.reversed |= now < self.last or now // DAY_MS != self.judged // DAY_MS
+        self.last = now
+        return now
+
+    def hold(self):
+        now = self.read_clock()
+        if self.reversed:
+            return "cost_clock"
+        if self.stopping():
+            return "codex_cancelled"
+        if self.expired() or now >= self.until or time.monotonic_ns() >= self.deadline:
+            return "codex_late"
+
+    def version(self, db):
+        if db.in_transaction or not os.path.samestat(self.identity, self.database.stat()):
+            raise ValueError
+        with closing(db.execute("pragma data_version")) as cursor:
+            [(value,)] = cursor.fetchall()
+        if type(value) is not int:
+            raise ValueError
+        return value
+
+    def validate(self, db):
+        if load_config(self.path) != self.config or self.version(db) != self.before:
+            return "codex_evidence"
+        return self.hold()
+
+    def attempt(self, log, db, org, cli, agent, epoch, bot, latest, directory, check):
+        sid = agent["orcaSessionId"]
+        try:
+            hold = self.hold()
+            if hold:
+                return hold
+            proof = codex_anchor(db, CodexFiles(directory), sid, epoch, latest,
+                                 self.last, sections=CANDIDATE)
+            hold = self.hold()
+            if hold:
+                return hold
+            files = CodexFiles(directory)
+            self.before = self.version(db)
+            if (codex_anchor(db, files, sid, epoch, latest, self.last, sections=PRE_SEND) != proof
+                    or self.version(db) != self.before):
+                return "codex_evidence"
+        except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
+            return "codex_evidence"
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(codex_lock(self.state))
+            except BlockingIOError:
+                return "codex_busy"
+            hold = self.hold()
+            if hold:
+                return hold
+            return send(log, db, cli, agent, epoch, dict(self.config, start=18, end=24),
+                        self.read_clock, check, org, bot, latest, previous_proof=(proof, self.judged),
+                        files=files, guard=self)
+
+
 def send(
     log,
     db,
@@ -1420,6 +1534,7 @@ def send(
     scope=None,
     previous_proof=None,
     files=None,
+    guard=None,
 ):
     provider = a["agent"]
     codex = provider == "codex"
@@ -1433,6 +1548,8 @@ def send(
         truncated = fresh["truncated"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "role_unknown"
+    if guard and (hold := guard.hold()):
+        return hold
     generation = db.execute(
         "select epoch from journal_chat_state where session_id=?", (sid,)
     ).fetchone()
@@ -1476,11 +1593,14 @@ def send(
     if codex:
         try:
             previous_proof, judged = previous_proof
-            if codex_anchor(db, files, sid, epoch, previous, clock(), sections=PRE_SEND) != previous_proof:
+            if guard is None and codex_anchor(
+                    db, files, sid, epoch, previous, clock(), sections=PRE_SEND) != previous_proof:
                 return "codex_evidence"
         except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
             return "codex_evidence"
-    now = clock()
+    if guard and (hold := guard.hold()):
+        return hold
+    now = guard.last if guard else clock()
     completed = latest[1] if latest else None
     check["send_ms"] = now
     check["send_c"] = (
@@ -1513,7 +1633,9 @@ def send(
     day = now // DAY_MS
     with log:
         log.execute("begin immediate")
-        locked = clock()
+        if guard and (hold := guard.hold()):
+            return hold
+        locked = guard.last if guard else clock()
         if week_start(locked) != week_start(now):
             return "cost_clock"
         if codex:
@@ -1531,6 +1653,9 @@ def send(
             hold = codex_hold(log)
             if hold:
                 return hold
+        if guard and log.execute("""select 1 from attempts where session_id=? and epoch=?
+                and result in ('pending','unknown') limit 1""", (sid, epoch)).fetchone():
+            return "receipt_unknown"
         hold = cost_hold(log, now, provider)
         if hold:
             return hold
@@ -1554,10 +1679,19 @@ def send(
                 files.read(previous_proof[0], now)
             except PREFIX_ERRORS:
                 return "codex_evidence"
-            final = clock()
+            if guard and (hold := guard.hold()):
+                return hold
+            final = guard.last if guard else clock()
             if final < now or final // DAY_MS != day or final-completed >= config["end"]*MINUTE:
                 return "cost_clock"
-            reserve_codex(log, key)
+            if guard:
+                try:
+                    hold = guard.validate(db)
+                    if hold:
+                        return hold
+                except PREFIX_ERRORS + (sqlite3.Error,):
+                    return "codex_evidence"
+            seq = reserve_codex(log, key)
         log.execute(
             """insert into attempts(session_id,epoch,updated_ms,result,quota_day,cost_ms,cost_anchor,provider)
                values(?,?,?,'unknown',?,?,?,?)""", (*key, day, now, latest[0], provider),
@@ -1570,6 +1704,20 @@ def send(
         log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     if codex:
         check["reserved"] = True
+        if guard:
+            try:
+                files.read(previous_proof[0], now)
+                if isinstance(cli, Cli):
+                    cli.available()
+                hold = guard.validate(db)
+            except Exception:
+                hold = "codex_evidence"
+            if hold:
+                try:
+                    confirm_not_sent(log, key, seq, clock())
+                except Exception as error:
+                    raise RuntimeError("reservation unavailable") from error
+                return "not_sent"
     reply = cli(
         "agent",
         "send",
@@ -1789,8 +1937,203 @@ class PatrolTiming:
         return result
 
 
+@dataclass
+class CodexCandidate:
+    rowid: int
+    record: dict
+    agent: dict
+    bot: bool
+    latest: tuple
+    deadline: int
+
+    def finish(self, log, stream, result, check=None):
+        r = self.record
+        if check:
+            r.update(check)
+        if result == "not_sent":
+            r.update(action="none", effective="none", reason="codex_not_sent")
+        elif result not in ("sent", "pending", "unknown", "failed", "race", "unmatched",
+                            "duplicate", "changed", "expired", "unsafe_c", "limit"):
+            r.update(action="none", effective="none", reason=result)
+            result = "observe"
+        r["result"] = result
+        line = json.dumps(r, allow_nan=False)
+        with log:
+            changed = log.execute("""update decisions set action=?,reason=?,result=?
+                where rowid=? and at_ms=? and session_id=? and epoch=? and updated_ms=?
+                and reason='codex_checking'""", (r["action"], r["reason"], result, self.rowid,
+                r["at_ms"], r["session_id"], r["epoch"], r["updated_ms"]))
+            if changed.rowcount != 1:
+                raise RuntimeError("observation changed")
+        with measured("stage1_flush"), _stage_lock:
+            print(line, file=stream, flush=True)
+
+
+class CodexBatch:
+    def __init__(self, owner, scheduled_ms, tick_ms, busy):
+        self.owner, self.busy = owner, busy
+        self.scheduled, self.tick = scheduled_ms, tick_ms
+        self.items = []
+        self.resolve = False
+        self.expired = threading.Event()
+        self.result = None
+        self.failed = False
+
+    def observe(self, log, row, record, agent, bot, latest, observed_ns):
+        until = min(self.scheduled + INTERVAL_MS, latest[1] + 24*MINUTE)
+        deadline = observed_ns + int(until - record["at_ms"])*1_000_000
+        with log:
+            rowid = log.execute(INSERT_DECISION, (*row[:7], "none", "codex_checking",
+                                                 False, "observe")).lastrowid
+        self.items.append(CodexCandidate(rowid, record, deepcopy(agent), bot, latest, deadline))
+
+    @contextmanager
+    def storage(self):
+        state = self.owner.state
+        path = state / "keeper.sqlite3"
+        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True,
+                                     factory=LedgerConnection)) as log, (
+                state / "stage1.jsonl").open("a", encoding="utf-8") as stream:
+            yield log, stream
+
+    def cancel(self, worker=False):
+        if self.items:
+            with self.storage() as (log, stream), ExitStack() as stack:
+                if worker:
+                    stack.enter_context(codex_lock(self.owner.state, wait=True))
+                while self.items:
+                    self.items.pop(0).finish(log, stream, "codex_cancelled")
+
+    def process(self, cli):
+        owner = self.owner
+        args, state, clock = owner.args, owner.state, owner.clock
+        root = args.orca_dir or Path.home() / "Library/Application Support/Orca"
+        directory = args.codex_dir or Path.home() / ".codex"
+        path = root / "agent-session-domain.db"
+        identity = path.stat()
+        code = 0
+        with self.storage() as (log, stream), closing(readonly(path)) as db, closing(
+                readonly(root / "orchestration.db")) as org:
+            if self.resolve:
+                resolve_codex(log, db, directory, clock(), state_dir=state)
+            while self.items:
+                item = self.items[0]
+                r = item.record
+                guard = SendGuard(args.config, self.config, root, state, clock, self.scheduled,
+                                  r["at_ms"], item.latest[1], owner.stopping, self.expired.is_set,
+                                  item.deadline, identity)
+                check = {}
+                result = guard.hold() or codex_hold(log)
+                if not result and not self.budget:
+                    result = "limit"
+                if not result:
+                    try:
+                        result = guard.attempt(log, db, org, cli, item.agent, r["epoch"],
+                                               item.bot, item.latest, directory, check)
+                    except BudgetExhausted:
+                        result = "unknown" if check.get("reserved") else "codex_cancelled"
+                    except PREFIX_ERRORS + (sqlite3.Error, AttributeError):
+                        result = "unknown" if check.get("reserved") else "codex_evidence"
+                    except BaseException:
+                        if check.pop("reserved", False):
+                            with codex_lock(state, wait=True):
+                                self.items.pop(0).finish(log, stream, "unknown", check)
+                        raise
+                reserved = check.pop("reserved", False)
+                if reserved:
+                    self.budget -= 1
+                if result in ("unknown", "pending", "unmatched", "race", "failed"):
+                    code = 2
+                with codex_lock(state, wait=True):
+                    self.items.pop(0).finish(log, stream, result, check)
+                if reserved and result != "not_sent":
+                    resolve_codex(log, db, directory, clock(), state_dir=state)
+                if cli.exhausted:
+                    return 1
+        return code
+
+    def run(self):
+        try:
+            self.measure()
+        except BaseException:
+            self.failed = True
+        finally:
+            try:
+                self.cancel(worker=True)
+            except BaseException:
+                self.failed = True
+
+    def measure(self):
+        start = time.monotonic_ns()
+        cli = Cli(self.owner.args.orca_cli)
+        cli.calls, cli.elapsed_ns = self.used
+        try:
+            timing = PatrolTiming()
+            token = _patrol.set(timing)
+        except Exception:
+            token = timing = None
+        try:
+            code = self.process(cli)
+        finally:
+            if token is not None:
+                try:
+                    _patrol.reset(token)
+                except Exception:
+                    timing = None
+        self.result = dict(scheduled_ms=self.scheduled, tick_ms=self.tick, exit_code=code,
+                           duration_ms=(time.monotonic_ns()-start)//1_000_000,
+                           cli_calls=cli.calls-self.used[0], retries=cli.retries,
+                           cli_ms=(cli.elapsed_ns-self.used[1])//1_000_000,
+                           budget_exhausted=int(cli.exhausted))
+        if timing is not None and timing.active:
+            try:
+                self.result["timing"] = timing.finish()
+            except Exception:
+                pass
+
+
+class CodexOffpath:
+    def __init__(self, args, state, clock, stopping):
+        self.args, self.state, self.clock, self.stopping = args, state, clock, stopping
+        self.thread = self.current = None
+
+    def should_stop(self):
+        return self.stopping() or (self.current is not None and self.current.failed)
+
+    def begin(self, scheduled_ms, tick_ms, extra):
+        if self.current:
+            self.current.expired.set()
+            if self.thread is None or not self.thread.is_alive():
+                if self.current.failed:
+                    raise RuntimeError("codex unavailable")
+                extra["codex_offpath"] = self.current.result
+                self.thread = self.current = None
+        return CodexBatch(self, scheduled_ms, tick_ms, self.current is not None)
+
+    def submit(self, batch, cli):
+        batch.used = cli.calls, cli.elapsed_ns
+        try:
+            thread = threading.Thread(target=batch.run)
+            thread.start()
+        except (RuntimeError, OSError):
+            batch.cancel()
+            batch.result = dict(scheduled_ms=batch.scheduled, tick_ms=batch.tick, exit_code=1,
+                                duration_ms=0, cli_calls=0, cli_ms=0, retries=0, budget_exhausted=0)
+            thread = None
+        self.current, self.thread = batch, thread
+
+    def close(self):
+        if self.current:
+            self.current.expired.set()
+            if self.thread is not None:
+                self.thread.join()
+            if self.current.failed:
+                raise RuntimeError("codex unavailable")
+
+
 class ScheduleLog:
-    def __init__(self, args, state, clock):
+    def __init__(self, args, state, clock, offpath=None):
+        self.offpath = offpath
         self.settings_history = SettingsHistory()
         self.args = args
         self.state = state
@@ -1804,6 +2147,19 @@ class ScheduleLog:
         self.write("skip", scheduled_ms=scheduled_ms, count=count, reason=reason)
 
     def run(self, scheduled_ms, tick_ms):
+        extra = {}
+        batch = self.offpath.begin(scheduled_ms, tick_ms, extra) if self.offpath else None
+        try:
+            end, cli = self.patrol(scheduled_ms, tick_ms, batch, extra)
+            if batch and "codex_submitted" in extra and not self.offpath.stopping():
+                self.offpath.submit(batch, cli)
+                batch = None
+            return end
+        finally:
+            if batch:
+                batch.cancel()
+
+    def patrol(self, scheduled_ms, tick_ms, batch, extra):
         start = time.monotonic_ns()
         try:
             timing = PatrolTiming()
@@ -1818,7 +2174,8 @@ class ScheduleLog:
             token = timing = None
         try:
             code = run_once(self.args, self.state, cli, self.clock,
-                            settings_history=self.settings_history, **times)
+                            settings_history=self.settings_history, **times,
+                            **({"batch": batch} if batch else {}))
         finally:
             if token is not None:
                 try:
@@ -1828,7 +2185,8 @@ class ScheduleLog:
                         timing.active = False
         end = self.clock()
         duration = time.monotonic_ns() - start
-        extra = {}
+        if batch and code in (0, 2) and (batch.items or batch.resolve) and not self.offpath.stopping():
+            extra["codex_submitted"] = len(batch.items)
         if timing is not None and timing.active:
             try:
                 extra["timing"] = timing.finish()
@@ -1839,7 +2197,7 @@ class ScheduleLog:
             cli_calls=cli.calls, cli_ms=cli.elapsed_ns // 1_000_000,
             retries=cli.retries, budget_exhausted=cli.exhausted,
         )
-        return end
+        return end, cli
 
 
 def run_once(args, state, cli, clock, **times):
@@ -1896,8 +2254,13 @@ def daemon(args, state):
             return 75
         previous = signal.signal(signal.SIGTERM, stop)
         try:
-            events = ScheduleLog(args, state, wall_ms)
-            schedule(wall_ms, time.sleep, events.run, events.skip, lambda: stopping)
+            offpath = CodexOffpath(args, state, wall_ms, lambda: stopping)
+            events = ScheduleLog(args, state, wall_ms, offpath)
+            try:
+                schedule(wall_ms, time.sleep, events.run, events.skip, offpath.should_stop)
+            finally:
+                stopping = True
+                offpath.close()
         finally:
             signal.signal(signal.SIGTERM, previous)
     return 0
@@ -2706,6 +3069,22 @@ def codex_delivery(db, directory, a, now, files=None, *, sections=None):
 def reserve_codex(log, key):
     log.execute("""insert into codex_wakes(session_id,epoch,updated_ms,seq,state)
         select ?,?,?,coalesce(max(seq),0)+1,'pending' from codex_wakes""", key)
+    return log.execute("select seq from codex_wakes where state='pending'").fetchone()[0]
+
+
+def confirm_not_sent(log, key, seq, now):
+    with log:
+        log.execute("begin immediate")
+        attempt = log.execute("""update attempts set result='not_sent'
+            where session_id=? and epoch=? and updated_ms=? and provider='codex'
+            and result='unknown' and request is null and op is null and delivery is null
+            and turn_id is null""", key)
+        wake = log.execute("""update codex_wakes set state='undelivered',decided_ms=?,
+            first_input=null,first_cached=null,input_sum=null,cached_sum=null,stop=null
+            where session_id=? and epoch=? and updated_ms=? and seq=? and state='pending'""",
+                           (now, *key, seq))
+        if attempt.rowcount != 1 or wake.rowcount != 1:
+            raise RuntimeError("reservation changed")
 
 
 def codex_hold(log):
@@ -2718,13 +3097,14 @@ def codex_hold(log):
 
 
 @measured("codex_resolve")
-def resolve_codex(log, db, directory, now, files=None):
-    cursor = log.execute("""select a.*,w.seq from codex_wakes w join attempts a
-        using(session_id,epoch,updated_ms) where w.state='pending' and a.provider='codex'""")
-    row = cursor.fetchone()
-    if not row:
-        return
-    a = dict(zip((c[0] for c in cursor.description), row))
+def resolve_codex(log, db, directory, now, files=None, *, state_dir=None):
+    pending = """select a.*,w.seq from codex_wakes w join attempts a
+        using(session_id,epoch,updated_ms) where w.state='pending' and a.provider='codex'"""
+    with closing(log.execute(pending)) as cursor:
+        row = cursor.fetchone()
+        if not row:
+            return
+        a = dict(zip((c[0] for c in cursor.description), row))
     amounts = (None,)*4
     try:
         if a["result"] not in ("sent", "failed", "race"):
@@ -2739,8 +3119,16 @@ def resolve_codex(log, db, directory, now, files=None):
         if now < a["cost_ms"] + 10*MINUTE:
             return
         state = "unknown"
-    with log:
+    with ExitStack() as stack:
+        if state_dir is not None:
+            try:
+                stack.enter_context(codex_lock(state_dir))
+            except BlockingIOError:
+                return
+        stack.enter_context(log)
         log.execute("begin immediate")
+        if log.execute(pending).fetchone() != row:
+            return
         previous = log.execute("""select state from codex_wakes where seq<?
             and seq>(select coalesce(max(seq),0) from codex_wakes where resumed_ms is not null)
             and state<>'undelivered' order by seq desc limit 1""", (a["seq"],)).fetchone()
@@ -2938,6 +3326,15 @@ def cost_snapshot(log, week, limits=None, provider="claude"):
     rows = list(relevant_attempts((dict(zip(names, row)) for row in cursor), week+WEEK, limits or {}))
     if count != sum(in_week(a, week+WEEK) for a in rows):
         raise ValueError
+    if provider == "codex":
+        for row in rows:
+            if row["result"] != "not_sent":
+                continue
+            state = log.execute("""select state from codex_wakes where session_id=:session_id
+                and epoch=:epoch and updated_ms=:updated_ms""", row).fetchone()
+            if state != ("undelivered",) or any(row[field] is not None
+                    for field in ("request", "op", "delivery", "turn_id")):
+                raise ValueError
     return count, previous, first == week, rows
 
 
@@ -2956,23 +3353,34 @@ def weekly_cost(args, path, now, provider="claude"):
             raise Incomplete
         snapshot = cost_snapshot(log, week, provider=provider)
     count, previous, partial, attempts = snapshot
+    remaining = attempts
+    skipped = 0
+    if provider == "codex":
+        remaining = [a for a in attempts if a["result"] != "not_sent"]
+        skipped = count - sum(in_week(a, week+WEEK) for a in remaining)
     limits = {}
     root = args.orca_dir or Path.home() / "Library/Application Support/Orca"
     directory = args.claude_dir or Path.home() / ".claude"
     try:
-        with closing(readonly(root / "agent-session-domain.db")) as db:
-            db.execute("pragma busy_timeout=0")
-            if provider == "codex":
-                directory = args.codex_dir or Path.home() / ".codex"
-                values = measure_codex_cost(attempts, db, directory, week+WEEK, now)
+        with ExitStack() as stack:
+            if skipped == count and provider == "codex":
+                values = measure_codex_cost([], None, directory, week+WEEK, now)
             else:
+                db = stack.enter_context(closing(readonly(root / "agent-session-domain.db")))
+                db.execute("pragma busy_timeout=0")
+            if provider == "codex" and skipped < count:
+                directory = args.codex_dir or Path.home() / ".codex"
+                values = measure_codex_cost(remaining, db, directory, week+WEEK, now)
+            elif provider == "claude":
                 values = measure_cost(attempts, db, directory, week+WEEK, now, limits)
     except sqlite3.Error as error:
         if database_busy(error):
             raise BlockingIOError from error
-        values = dict(waiting=now < week+WEEK+DAY_MS, wake=None, saved=None, unknown=count,
-                      reasons={"source": count}, tokens=None, saved_tokens=None, crossing=None,
+        values = dict(waiting=now < week+WEEK+DAY_MS, wake=None, saved=None, unknown=count-skipped,
+                      reasons={"source": count-skipped}, tokens=None, saved_tokens=None, crossing=None,
                       chains=None)
+    if skipped:
+        values["undelivered"] = values.get("undelivered", 0) + skipped
     snapshot = count, previous, partial, list(relevant_attempts(attempts, week+WEEK, limits))
     if values.pop("waiting"):
         raise Incomplete
@@ -3042,10 +3450,11 @@ def cost_command(args, state):
         resume = args.resume_cost is not None or args.resume_codex_cache is not None
         with (state / ("tick.lock" if resume else "cost.lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if args.resume_codex_cache is not None:
-                return resume_codex(args, path)
             if resume:
-                return resume_cost(args, path)
+                with codex_lock(state):
+                    if args.resume_codex_cache is not None:
+                        return resume_codex(args, path)
+                    return resume_cost(args, path)
             now = wall_ms()
             with closing(readonly(path)) as log:
                 mixed = log.execute("select 1 from cost_weeks where provider='codex' limit 1").fetchone()
