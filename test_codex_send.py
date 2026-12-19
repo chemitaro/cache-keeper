@@ -794,3 +794,222 @@ class Guide(TickFixture):
             details, summary, weeks = [db.execute(q, params).fetchall() for q in sql.split(";") if q.strip()]
             self.assertEqual((len(details), summary[0][-1]), expected)
             self.assertEqual(weeks, [])
+
+
+class OffpathSend(EvidenceFixture):
+    def setUp(self):
+        super().setUp()
+        k.private_state(self.state)
+        self.config = self.root / "options.json"
+        self.config.write_text(json.dumps(Patrol.options))
+        self.log = k.ledger(self.state / "keeper.sqlite3")
+        self.addCleanup(self.log.close)
+        self.reader = k.readonly(self.root / "agent-session-domain.db")
+        self.addCleanup(self.reader.close)
+        self.check = {}
+        self.cancelled = False
+
+    def attempt_send(self, cli=None):
+        guard = k.SendGuard(self.config, Patrol.options, self.root, self.state,
+                            lambda: self.now, NOW, NOW, NOW-1199900,
+                            lambda: self.cancelled, lambda: False)
+        return guard.attempt(self.log, self.reader, self.org, cli or self.cli,
+                             self.agent, EPOCH, False, ("tp", NOW-1199900),
+                             self.root, self.check)
+
+    def cli(self, *args):
+        if args[:2] == ("agent", "send"):
+            self.calls.append(args)
+            return {}
+        return super().cli(*args)
+
+    def test_independent_reads_before_inventory(self):
+        stages = []
+        anchor = k.codex_anchor
+
+        def observe(db, files, *args, sections):
+            self.assertFalse(self.calls)
+            stages.append((sections, files))
+            return anchor(db, files, *args, sections=sections)
+
+        with patch.object(k, "codex_anchor", observe):
+            self.assertEqual(self.attempt_send(), "unknown")
+        self.assertEqual([s for s, _ in stages], [k.CANDIDATE, k.PRE_SEND])
+        self.assertIsNot(stages[0][1], stages[1][1])
+        self.assertEqual(self.calls[-1], ("agent", "send", "orca_session_id:"+SID, k.DEFAULT_MESSAGE))
+        self.assertEqual(len(self.rows("attempts")), 1)
+
+    def test_wal_change_during_second_owner_read(self):
+        self.reader.close()
+        self.db.execute("pragma journal_mode=wal")
+        owner = self
+
+        class Reader(sqlite3.Connection):
+            reads = 0
+
+            def execute(self, sql, *args):
+                cursor = super().execute(sql, *args)
+                if "select distinct session_id,epoch from journal_items" in sql:
+                    self.reads += 1
+                    if self.reads == 2:
+                        with owner.db:
+                            owner.db.execute("""insert into journal_items
+                                (session_id,epoch,kind,root,hidden,codex_thread_id)
+                                values ('other','old','message',1,0,?)""", (THREAD,))
+                return cursor
+
+        self.reader = sqlite3.connect(self.root / "agent-session-domain.db", factory=Reader)
+        self.addCleanup(self.reader.close)
+        self.assertEqual(self.attempt_send(), "codex_evidence")
+        self.assertEqual(self.reader.reads, 2)
+        self.assertFalse(self.rows("attempts"))
+
+    def test_recheck_before_reservation(self):
+        for change in ("config", "pending", "deadline", "cancel", "reverse", "file", "role", "epoch"):
+            with self.subTest(change=change):
+                def fresh(*args):
+                    if args == ("agent", "list"):
+                        if change == "config":
+                            self.config.write_text("{}")
+                        if change == "pending":
+                            with self.log:
+                                self.log.execute("insert into attempts(session_id,epoch,updated_ms,result) "
+                                                 "values(?,?,1,'unknown')", (SID, EPOCH))
+                        if change == "deadline":
+                            self.now += k.INTERVAL_MS
+                        if change == "cancel":
+                            self.cancelled = True
+                        if change == "reverse":
+                            self.now -= 1
+                        if change == "file":
+                            self.path.write_bytes(self.path.read_bytes()+b"\n")
+                        if change == "role":
+                            return dict(agents=[dict(self.agent, state="working")], truncated=False)
+                        if change == "epoch":
+                            with self.db:
+                                self.db.execute("update journal_chat_state set epoch='new'")
+                    return self.cli(*args)
+                original = self.path.read_bytes()
+                self.attempt_send(fresh)
+                self.assertFalse(self.rows("codex_wakes"))
+                self.assertFalse(any(c[:2] == ("agent", "send") for c in self.calls))
+                with self.log:
+                    self.log.execute("delete from attempts")
+                self.config.write_text(json.dumps(Patrol.options))
+                self.cancelled = False
+                self.now = NOW
+                self.path.write_bytes(original)
+
+    def after_commit(self, change):
+        original = k.LedgerConnection.__exit__
+        def commit(log, *args):
+            result = original(log, *args)
+            if self.rows("codex_wakes") and not self.check.get("reserved"):
+                change()
+            return result
+        with patch.object(k.LedgerConnection, "__exit__", commit):
+            return self.attempt_send()
+
+    def test_post_commit_cancellation_keeps_quota_not_pending(self):
+        self.assertEqual(self.after_commit(lambda: setattr(self, "cancelled", True)), "not_sent")
+        self.assertTrue(self.check["reserved"])
+        self.assertEqual(self.rows("attempts")[0]["result"], "not_sent")
+        self.assertEqual(self.rows("codex_wakes")[0]["state"], "undelivered")
+        self.assertEqual(self.rows("cost_weeks")[0]["reservations"], 1)
+        self.assertEqual(len(self.rows("window_attempts")), 1)
+        self.assertFalse(self.rows("sends"))
+        self.assertFalse(k.codex_hold(self.log))
+        self.assertFalse(any(c[:2] == ("agent", "send") for c in self.calls))
+        self.cancelled = False
+        self.assertEqual(self.attempt_send(), "duplicate")
+
+    def test_post_commit_evidence_error(self):
+        self.assertEqual(self.after_commit(self.path.unlink), "not_sent")
+
+    def test_post_commit_write(self):
+        def change():
+            with self.db:
+                self.db.execute("update journal_items set hidden=1")
+        self.assertEqual(self.after_commit(change), "not_sent")
+
+    def test_post_commit_deadline(self):
+        self.assertEqual(self.after_commit(lambda: setattr(self, "now", NOW+240100)), "not_sent")
+
+    def test_atomic_not_sent(self):
+        def interfere():
+            self.cancelled = True
+            self.log.execute("""create trigger refuse before update on codex_wakes
+                                begin select raise(ignore); end""")
+        with self.assertRaises(RuntimeError):
+            self.after_commit(interfere)
+        self.assertEqual(self.rows("attempts")[0]["result"], "unknown")
+        self.assertEqual(self.rows("codex_wakes")[0]["state"], "pending")
+
+    def test_send_exception_is_unknown_even_on_restart(self):
+        def fail(*args):
+            if args[:2] == ("agent", "send"):
+                raise TimeoutError
+            return self.cli(*args)
+        with self.assertRaises(TimeoutError):
+            self.attempt_send(fail)
+        self.log.close()
+        with k.ledger(self.state / "keeper.sqlite3") as log:
+            k.resolve_codex(log, self.reader, self.root, NOW+600000)
+        self.assertEqual(self.rows("attempts")[0]["result"], "unknown")
+        self.assertEqual(self.rows("codex_wakes")[0]["state"], "unknown")
+
+    def weekly(self):
+        args = SimpleNamespace(orca_dir=self.root/"missing", codex_dir=self.root, claude_dir=None)
+        return k.weekly_cost(args, self.state/"keeper.sqlite3",
+                             k.week_start(NOW)+k.WEEK+k.DAY_MS, "codex")
+
+    def test_weekly_without_source(self):
+        self.after_commit(self.path.unlink)
+        result = self.weekly()
+        self.assertEqual([result[x] for x in ("reservations", "undelivered", "unknown",
+                                              "measured", "wake", "saved")], [1, 1, 0, 0, 0, 0])
+
+    def test_weekly_mixed_and_inconsistent(self):
+        self.after_commit(self.path.unlink)
+        with self.log:
+            self.log.execute("update attempts set request='unexpected'")
+        with self.assertRaises(ValueError):
+            self.weekly()
+        with self.log:
+            self.log.execute("update attempts set request=null")
+            self.log.execute("update cost_weeks set reservations=2")
+            self.log.execute("""insert into attempts(session_id,epoch,updated_ms,result,cost_ms,provider)
+                values(?,?,1,'unknown',?,'codex')""", (SID, EPOCH, NOW+1))
+        result = self.weekly()
+        self.assertEqual([result[x] for x in ("reservations", "undelivered", "unknown")], [2, 1, 1])
+        self.assertEqual(result["reasons"], {"source": 1})
+
+    def test_not_sent_does_not_reset_or_increment_streak(self):
+        with self.log:
+            self.log.execute("""insert into codex_wakes(session_id,epoch,updated_ms,seq,state)
+                                values('old','old',1,1,'miss')""")
+        self.after_commit(lambda: setattr(self, "cancelled", True))
+        self.log.close()
+        with k.ledger(self.state/"keeper.sqlite3") as log:
+            k.resolve_codex(log, self.reader, self.root, NOW+600000)
+            self.assertIsNone(k.codex_hold(log))
+            with log:
+                key = (SID, EPOCH, NOW)
+                log.execute("""insert into attempts(session_id,epoch,updated_ms,result,cost_ms,provider)
+                               values(?,?,?,'unknown',?,'codex')""", (*key, NOW))
+                k.reserve_codex(log, key)
+            k.resolve_codex(log, self.reader, self.root, NOW+600000)
+            self.assertEqual(k.codex_hold(log), "codex_cache_streak")
+
+    def test_no_send_after_transient_clock_reversal(self):
+        def fresh(*args):
+            if args == ("agent", "list"):
+                self.now = NOW-1
+            return self.cli(*args)
+        original = k.history
+        def advance(*args):
+            self.now = NOW+1
+            return original(*args)
+        with patch.object(k, "history", advance):
+            self.attempt_send(fresh)
+        self.assertFalse(self.rows("attempts"))

@@ -1401,6 +1401,86 @@ def input_hold(db, sid, epoch, now, send_ms):
     return hold
 
 
+@contextmanager
+def codex_lock(state, wait=False):
+    with (state / "codex.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+
+
+class SendGuard:
+    def __init__(self, path, config, root, state, clock, scheduled, judged, completed,
+                 stopping, expired, deadline=None, identity=None):
+        self.path, self.config, self.state = path, config, state
+        self.database = root / "agent-session-domain.db"
+        self.identity = identity or self.database.stat()
+        self.reversed = False
+        self.clock, self.stopping, self.expired = clock, stopping, expired
+        self.judged = self.last = judged
+        self.until = min(scheduled + INTERVAL_MS, completed + 24*MINUTE)
+        self.deadline = deadline if deadline is not None else (
+            time.monotonic_ns() + (self.until - judged)*1_000_000)
+
+    def read_clock(self):
+        now = self.clock()
+        self.reversed |= now < self.last or now // DAY_MS != self.judged // DAY_MS
+        self.last = now
+        return now
+
+    def hold(self):
+        now = self.read_clock()
+        if self.reversed:
+            return "cost_clock"
+        if self.stopping():
+            return "codex_cancelled"
+        if self.expired() or now >= self.until or time.monotonic_ns() >= self.deadline:
+            return "codex_late"
+
+    def version(self, db):
+        if db.in_transaction or not os.path.samestat(self.identity, self.database.stat()):
+            raise ValueError
+        with closing(db.execute("pragma data_version")) as cursor:
+            [(value,)] = cursor.fetchall()
+        if type(value) is not int:
+            raise ValueError
+        return value
+
+    def validate(self, db):
+        if load_config(self.path) != self.config or self.version(db) != self.before:
+            return "codex_evidence"
+        return self.hold()
+
+    def attempt(self, log, db, org, cli, agent, epoch, bot, latest, directory, check):
+        sid = agent["orcaSessionId"]
+        try:
+            hold = self.hold()
+            if hold:
+                return hold
+            proof = codex_anchor(db, CodexFiles(directory), sid, epoch, latest,
+                                 self.last, sections=CANDIDATE)
+            hold = self.hold()
+            if hold:
+                return hold
+            files = CodexFiles(directory)
+            self.before = self.version(db)
+            if (codex_anchor(db, files, sid, epoch, latest, self.last, sections=PRE_SEND) != proof
+                    or self.version(db) != self.before):
+                return "codex_evidence"
+        except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
+            return "codex_evidence"
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(codex_lock(self.state))
+            except BlockingIOError:
+                return "codex_busy"
+            hold = self.hold()
+            if hold:
+                return hold
+            return send(log, db, cli, agent, epoch, dict(self.config, start=18, end=24),
+                        self.read_clock, check, org, bot, latest, previous_proof=(proof, self.judged),
+                        files=files, guard=self)
+
+
 def send(
     log,
     db,
@@ -1420,6 +1500,7 @@ def send(
     scope=None,
     previous_proof=None,
     files=None,
+    guard=None,
 ):
     provider = a["agent"]
     codex = provider == "codex"
@@ -1476,7 +1557,8 @@ def send(
     if codex:
         try:
             previous_proof, judged = previous_proof
-            if codex_anchor(db, files, sid, epoch, previous, clock(), sections=PRE_SEND) != previous_proof:
+            if guard is None and codex_anchor(
+                    db, files, sid, epoch, previous, clock(), sections=PRE_SEND) != previous_proof:
                 return "codex_evidence"
         except PREFIX_ERRORS + (Incomplete, sqlite3.Error, AttributeError):
             return "codex_evidence"
@@ -1531,6 +1613,9 @@ def send(
             hold = codex_hold(log)
             if hold:
                 return hold
+        if guard and log.execute("""select 1 from attempts where session_id=? and epoch=?
+                and result in ('pending','unknown') limit 1""", (sid, epoch)).fetchone():
+            return "receipt_unknown"
         hold = cost_hold(log, now, provider)
         if hold:
             return hold
@@ -1557,7 +1642,14 @@ def send(
             final = clock()
             if final < now or final // DAY_MS != day or final-completed >= config["end"]*MINUTE:
                 return "cost_clock"
-            reserve_codex(log, key)
+            if guard:
+                try:
+                    hold = guard.validate(db)
+                    if hold:
+                        return hold
+                except PREFIX_ERRORS + (sqlite3.Error,):
+                    return "codex_evidence"
+            seq = reserve_codex(log, key)
         log.execute(
             """insert into attempts(session_id,epoch,updated_ms,result,quota_day,cost_ms,cost_anchor,provider)
                values(?,?,?,'unknown',?,?,?,?)""", (*key, day, now, latest[0], provider),
@@ -1570,6 +1662,20 @@ def send(
         log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     if codex:
         check["reserved"] = True
+        if guard:
+            try:
+                files.read(previous_proof[0], now)
+                if isinstance(cli, Cli):
+                    cli.available()
+                hold = guard.validate(db)
+            except Exception:
+                hold = "codex_evidence"
+            if hold:
+                try:
+                    confirm_not_sent(log, key, seq, clock())
+                except Exception as error:
+                    raise RuntimeError("reservation unavailable") from error
+                return "not_sent"
     reply = cli(
         "agent",
         "send",
@@ -2706,6 +2812,22 @@ def codex_delivery(db, directory, a, now, files=None, *, sections=None):
 def reserve_codex(log, key):
     log.execute("""insert into codex_wakes(session_id,epoch,updated_ms,seq,state)
         select ?,?,?,coalesce(max(seq),0)+1,'pending' from codex_wakes""", key)
+    return log.execute("select seq from codex_wakes where state='pending'").fetchone()[0]
+
+
+def confirm_not_sent(log, key, seq, now):
+    with log:
+        log.execute("begin immediate")
+        attempt = log.execute("""update attempts set result='not_sent'
+            where session_id=? and epoch=? and updated_ms=? and provider='codex'
+            and result='unknown' and request is null and op is null and delivery is null
+            and turn_id is null""", key)
+        wake = log.execute("""update codex_wakes set state='undelivered',decided_ms=?,
+            first_input=null,first_cached=null,input_sum=null,cached_sum=null,stop=null
+            where session_id=? and epoch=? and updated_ms=? and seq=? and state='pending'""",
+                           (now, *key, seq))
+        if attempt.rowcount != 1 or wake.rowcount != 1:
+            raise RuntimeError("reservation changed")
 
 
 def codex_hold(log):
@@ -2938,6 +3060,15 @@ def cost_snapshot(log, week, limits=None, provider="claude"):
     rows = list(relevant_attempts((dict(zip(names, row)) for row in cursor), week+WEEK, limits or {}))
     if count != sum(in_week(a, week+WEEK) for a in rows):
         raise ValueError
+    if provider == "codex":
+        for row in rows:
+            if row["result"] != "not_sent":
+                continue
+            state = log.execute("""select state from codex_wakes where session_id=:session_id
+                and epoch=:epoch and updated_ms=:updated_ms""", row).fetchone()
+            if state != ("undelivered",) or any(row[field] is not None
+                    for field in ("request", "op", "delivery", "turn_id")):
+                raise ValueError
     return count, previous, first == week, rows
 
 
@@ -2956,23 +3087,34 @@ def weekly_cost(args, path, now, provider="claude"):
             raise Incomplete
         snapshot = cost_snapshot(log, week, provider=provider)
     count, previous, partial, attempts = snapshot
+    remaining = attempts
+    skipped = 0
+    if provider == "codex":
+        remaining = [a for a in attempts if a["result"] != "not_sent"]
+        skipped = count - sum(in_week(a, week+WEEK) for a in remaining)
     limits = {}
     root = args.orca_dir or Path.home() / "Library/Application Support/Orca"
     directory = args.claude_dir or Path.home() / ".claude"
     try:
-        with closing(readonly(root / "agent-session-domain.db")) as db:
-            db.execute("pragma busy_timeout=0")
-            if provider == "codex":
-                directory = args.codex_dir or Path.home() / ".codex"
-                values = measure_codex_cost(attempts, db, directory, week+WEEK, now)
+        with ExitStack() as stack:
+            if skipped == count and provider == "codex":
+                values = measure_codex_cost([], None, directory, week+WEEK, now)
             else:
+                db = stack.enter_context(closing(readonly(root / "agent-session-domain.db")))
+                db.execute("pragma busy_timeout=0")
+            if provider == "codex" and skipped < count:
+                directory = args.codex_dir or Path.home() / ".codex"
+                values = measure_codex_cost(remaining, db, directory, week+WEEK, now)
+            elif provider == "claude":
                 values = measure_cost(attempts, db, directory, week+WEEK, now, limits)
     except sqlite3.Error as error:
         if database_busy(error):
             raise BlockingIOError from error
-        values = dict(waiting=now < week+WEEK+DAY_MS, wake=None, saved=None, unknown=count,
-                      reasons={"source": count}, tokens=None, saved_tokens=None, crossing=None,
+        values = dict(waiting=now < week+WEEK+DAY_MS, wake=None, saved=None, unknown=count-skipped,
+                      reasons={"source": count-skipped}, tokens=None, saved_tokens=None, crossing=None,
                       chains=None)
+    if skipped:
+        values["undelivered"] = values.get("undelivered", 0) + skipped
     snapshot = count, previous, partial, list(relevant_attempts(attempts, week+WEEK, limits))
     if values.pop("waiting"):
         raise Incomplete
