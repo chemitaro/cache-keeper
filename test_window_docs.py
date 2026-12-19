@@ -179,17 +179,17 @@ class Readme(unittest.TestCase):
         rules = section(self.text, "## 動き")
         order = ["`time_unknown`", "`epoch_unknown`", "`bot_inactive`", "`not_done`",
                  "`early`", "`outside_window`", "`receipt_unknown`", "`always`",
-                 "`unsafe_c`", "`prefix_changed`", "`api_unknown`", "`api_expired`"]
+                 "`unsafe_c`", "`recent_input`"]
         positions = [rules.index(token) for token in order]
         self.assertEqual(positions, sorted(positions))
-        for phrase in ("最新の完了ターン", "Codex は c の18分以上24分未満", "Antigravity は b"):
+        for phrase in ("最新の完了ターン", "Codex は c の18分以上24分未満", "Antigravity は c"):
             self.assertIn(phrase, rules)
 
     def test_settings_name_the_clock(self):
         settings = section(self.text, "## 設定")
         for key in ("`start`", "`end`"):
             line = next(l for l in settings.splitlines() if l.startswith("| " + key))
-            self.assertIn("Claude は完了", line)
+            self.assertIn("共通の完了から", line)
 
     def test_records_and_ledger(self):
         records = section(self.text, "## 記録")
@@ -202,11 +202,9 @@ class Readme(unittest.TestCase):
             self.assertIn(needle, guide)
 
     def test_hold_reasons_and_limits(self):
-        api = section(self.text, "### Claude の呼び出しの確認")
-        for needle in ("`api-request`", "`assistant`", "`usage`", "`api_unknown`",
-                       "`api_expired`", "60分", "従来の形"):
-            self.assertIn(needle, api)
-        self.assertIn("#### 従来の形の限界", api)
+        policy = section(self.text, "## 全 chat の有効化")
+        for needle in ("`verified`", "`codex_send`", "`prefix_recheck`", "旧台帳", "利用枠"):
+            self.assertIn(needle, policy)
 
     def test_resume_cost(self):
         cost = section(self.text, "## 費用")

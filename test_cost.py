@@ -375,7 +375,8 @@ class Patrol(fixture.TickFixture):
                 return {}
             return self.cli(*args)
         k.tick(self.root, self.state, fixture.ENABLED, fake, lambda: self.now)
-        self.assertEqual(len(self.rows("attempts")), 1)
+        self.assertFalse(self.rows("attempts"))
+        self.assertEqual(self.rows()[-1]["reason"], "cost_over")
 
     def test_stop_during_check(self):
         def cli(*args):
@@ -401,14 +402,14 @@ class Patrol(fixture.TickFixture):
             k.tick(self.root, self.state, fixture.ENABLED, fake, lambda: self.now)
             with sqlite3.connect(self.path) as db:
                 db.execute("update attempts set result='failed'")
-        self.assertEqual([(r["week"], r["reservations"]) for r in self.rows("cost_weeks")],
-                         [(monday-k.WEEK, 1), (monday, 2)])
+        self.assertEqual(len(self.rows("attempts")), 3)
+        self.assertFalse(self.rows("cost_weeks"))
 
     def test_indices_rollback(self):
         with sqlite3.connect(self.path) as db:
             for query, name in ((k.OPEN_WEEK, "cost_open"), (k.STOP_WEEK, "cost_stopped")):
                 self.assertIn(name, str(db.execute("explain query plan "+query).fetchall()))
-            db.execute("""create trigger fail before insert on cost_weeks
+            db.execute("""create trigger fail before insert on window_attempts
                 begin select raise(abort,'fail'); end""")
         self.assertEqual(self.tick(**fixture.ENABLED), 2)
         for table in ("attempts", "window_attempts", "cost_weeks"):
@@ -438,7 +439,7 @@ class Patrol(fixture.TickFixture):
         self.assertEqual(checks.count(("agent", "list")), 3)
         self.assertEqual(sum(c[1] == "worker-list" for c in self.calls), 3)
         self.assertEqual(self.rows("attempts")[0]["cost_ms"], monday)
-        self.assertEqual(self.rows("cost_weeks")[0]["week"], monday)
+        self.assertFalse(self.rows("cost_weeks"))
 
     def test_streak(self):
         with sqlite3.connect(self.path) as db:

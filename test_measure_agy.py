@@ -348,7 +348,9 @@ class Patrol(TickFixture):
                 "--state-dir", str(self.state), "--orca-dir", str(self.root),
                 "--config", str(config)]
         due = NOW - NOW % 300000
-        self.agent["updatedAt"] = due - 55 * 60000
+        self.agent["updatedAt"] = due - 60000
+        with self.db:
+            self.db.execute("UPDATE journal_items SET turn_completed_at=?", (due - 55 * 60000,))
 
         def command(args, **kwargs):
             self.assertEqual(args[0], str(self.root / "fake-cli"))
@@ -362,7 +364,7 @@ class Patrol(TickFixture):
                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
         for enabled in (True, False):
-            config.write_text(json.dumps(dict(self.options, send=enabled)))
+            config.write_text(json.dumps(dict(self.options, send=enabled, owner_log_ready=False)))
             for mode in ([], ["--daemon"]):
                 self.now = due - 1
                 with patch.object(sys, "argv", argv + mode), patch("time.sleep", wait), \
@@ -394,7 +396,7 @@ class Patrol(TickFixture):
             self.db.execute("INSERT INTO journal_chat_state VALUES (?,?)", (other, EPOCH))
             self.db.execute("""INSERT INTO journal_items SELECT ?,epoch,item_id,kind,message_role,
                 root,hidden,turn_completed_at,NULL,sequence FROM journal_items""", (other,))
-        self.options["always"].append(other)
+        self.options["exclude"] = [other]
 
         def fake(*args):
             if args[:2] in (("agent", "send"), ("agent", "wait")):
@@ -414,11 +416,9 @@ class Patrol(TickFixture):
         self.assertEqual([c[1] for c in self.calls if c[1] in ("send", "wait")], ["send", "wait"])
         self.assertEqual(len(self.rows("attempts")), 1)
         self.assertFalse(self.rows("sends"))
-        self.assertEqual([(r["provider"], r["reservations"]) for r in self.rows("cost_weeks")],
-                         [("claude", 1)])
+        self.assertFalse(self.rows("cost_weeks"))
 
-    def test_verified_rejects_antigravity(self):
+    def test_legacy_verified_still_loads(self):
         config = self.root / "config.json"
         config.write_text(json.dumps(dict(self.options, verified=["claude", "antigravity"])))
-        with self.assertRaises(ValueError):
-            keeper.load_config(config)
+        self.assertIn("antigravity", keeper.load_config(config)["verified"])
