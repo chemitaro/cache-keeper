@@ -1667,7 +1667,7 @@ class Main(TickFixture):
         self.assertEqual(self.invoke("--state-dir", state), 0)
         self.assertEqual(
             {p.name for p in state.iterdir()},
-            {"keeper.sqlite3", "tick.lock", "stage1.jsonl"},
+            {"keeper.sqlite3", "tick.lock", "codex.lock", "stage1.jsonl"},
         )
         self.assertFalse(self.default_state.exists())
 

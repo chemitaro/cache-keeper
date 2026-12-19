@@ -98,6 +98,15 @@ class EvaluationScripts(unittest.TestCase):
                 for age in (17, 18, 24)]
         self.expect(rows, 0, 1, held=1)
 
+    def test_delayed_codex_holds(self):
+        for reason in ("codex_busy", "codex_late", "codex_cancelled", "codex_not_sent"):
+            with self.subTest(reason=reason):
+                rows = [row(sid, age, provider="codex", reason=reason)
+                        for sid in ("held", "mixed", "missing") for age in (17, 18, 24)
+                        if age != 18 or sid != "missing"]
+                rows += [row("mixed", 20, provider="codex", reason="recent"), old(row("old", 55))]
+                self.expect(rows, 1, 3, held=1, legacy=1)
+
     def test_only_old_rows_cannot_be_evaluated(self):
         rows = [old(r) for r in CROSSING + SKIPPED]
         self.expect(rows, None, legacy=5)
