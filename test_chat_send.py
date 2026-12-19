@@ -46,6 +46,7 @@ class ChatSend(TickFixture):
         self.assertEqual([r["provider"] for r in self.rows("attempts")],
                          ["claude", "codex", "antigravity", "dsh", "future"])
         self.assertEqual([a[3:] for a in self.calls if a[1] == "send"], [(k.DEFAULT_MESSAGE,)] * 5)
+        self.assertEqual([r["timing"] for r in self.rows("attempts")], ["unknown"] * 5)
         self.assertFalse(self.rows("cost_weeks"))
         self.assertFalse(self.rows("codex_wakes"))
         self.assertTrue(all(r["window_clock"] == "completed" for r in self.observations()))
@@ -80,6 +81,7 @@ class ChatSend(TickFixture):
         self.assertEqual(self.tick(), 0)
         event, = [r for r in self.observations() if r.get("kind") == "reply"]
         for row in (event, self.rows("attempts")[0]):
+            self.assertEqual(row["timing"], "unknown")
             self.assertEqual((row["reply"], row["turn_started_ms"], row["turn_completed_ms"],
                               row["result"]), ("no_reply", NOW - 4000, NOW, "sent"))
 

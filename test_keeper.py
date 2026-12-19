@@ -1085,7 +1085,8 @@ class DailyLimit(TickFixture):
         rows = self.rows("attempts")
         self.assertEqual([r.pop("quota_day") for r in rows], [23148] * 23)
         self.assertEqual([r.pop("orca_only") for r in rows], [0] * 23)
-        for name in ("cost_ms", "cost_anchor", "cost_done_ms", "reply", "turn_started_ms", "turn_completed_ms"):
+        for name in ("cost_ms", "cost_anchor", "cost_done_ms", "reply", "turn_started_ms", "turn_completed_ms",
+                     "previous_completed_ms", "timing"):
             self.assertEqual([r.pop(name) for r in rows], [None] * 23)
         self.assertEqual([r.pop("provider") for r in rows], ["claude"] * 23)
         self.assertEqual(rows, before)
@@ -1578,7 +1579,7 @@ class Compatibility(TickFixture):
                 safety="ok",
                 result="sent",
                 send_ms=self.now,
-                send_c=55, reply="unknown", turn_started_ms=None, turn_completed_ms=self.now + 10,
+                send_c=55, timing="unknown", reply="unknown", turn_started_ms=None, turn_completed_ms=self.now + 10,
             ),
         )
 

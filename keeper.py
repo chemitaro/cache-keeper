@@ -75,6 +75,8 @@ DAY_MS = 86400000
 DAILY_LIMIT = 24
 DEFAULT_WINDOW = (53, 59)
 WINDOWS = {"codex": (18, 24)}
+DEFAULT_EXPIRY = 60 * MINUTE
+EXPIRIES = {"codex": 30 * MINUTE}
 
 
 _patrol = ContextVar("patrol", default=None)
@@ -150,7 +152,8 @@ def ledger(path):
         PRAGMA user_version=1;
     """)
     columns = {column[1] for column in db.execute("pragma table_info(attempts)")}
-    for name, kind in (("reply", "TEXT"), ("turn_started_ms", "INTEGER"),
+    for name, kind in (("previous_completed_ms", "INTEGER"), ("timing", "TEXT"),
+                       ("reply", "TEXT"), ("turn_started_ms", "INTEGER"),
                        ("turn_completed_ms", "INTEGER"), ("orca_only", "INTEGER NOT NULL DEFAULT 0"),
                        ("quota_day", "INTEGER"), ("cost_ms", "INTEGER"),
                        ("cost_anchor", "TEXT"), ("cost_done_ms", "INTEGER"),
@@ -819,21 +822,27 @@ def settle(log, db, cli, sid, epoch, updated, request, op, delivery, clock, *, c
     def timestamp(value):
         return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
 
-    details = dict(reply=category, turn_started_ms=timestamp(started),
+    provider, previous = log.execute(
+        "select provider,previous_completed_ms from attempts where session_id=? and epoch=? and updated_ms=?",
+        key,
+    ).fetchone()
+    started = timestamp(started)
+    timing = "unknown"
+    if timestamp(previous) is not None and started is not None and started >= previous:
+        timing = "on_time" if started - previous <= EXPIRIES.get(provider, DEFAULT_EXPIRY) else "late"
+    details = dict(reply=category, timing=timing, turn_started_ms=started,
                    turn_completed_ms=timestamp(completed))
     done = clock()
     with log:
         log.execute(
             """update attempts set result=?,turn_id=?,reply=?,turn_started_ms=?,
-               turn_completed_ms=? where session_id=? and epoch=? and updated_ms=?""",
+               turn_completed_ms=?,timing=? where session_id=? and epoch=? and updated_ms=?""",
             (result, turn if result == "sent" else None, category, details["turn_started_ms"],
-             details["turn_completed_ms"], *key),
+             details["turn_completed_ms"], timing, *key),
         )
     if check is not None:
         check.update(details)
     if records is not None:
-        provider, = log.execute("select provider from attempts where session_id=? and epoch=? and updated_ms=?",
-                                key).fetchone()
         print(json.dumps(dict(kind="reply", at_ms=done, session_id=sid, epoch=epoch,
                               updated_ms=updated, provider=provider, result=result, **details)),
               file=records, flush=True)
@@ -990,8 +999,9 @@ def send(log, db, cli, a, epoch, config, clock, check, org, was_bot, previous):
         if hold:
             return hold
         log.execute(
-            """insert into attempts(session_id,epoch,updated_ms,result,quota_day,provider,orca_only)
-               values(?,?,?,'unknown',?,?,1)""", (*key, day, provider),
+            """insert into attempts(session_id,epoch,updated_ms,result,quota_day,provider,orca_only,
+                                    previous_completed_ms,timing)
+               values(?,?,?,'unknown',?,?,1,?,'unknown')""", (*key, day, provider, completed),
         )
         log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     reply = cli(
