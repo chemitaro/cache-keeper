@@ -206,6 +206,24 @@ def turns(db, sid, epoch):
     )
 
 
+def window_start(db, sid, epoch, turn, completed, provider):
+    if provider in WINDOWS:
+        return completed
+    try:
+        row = db.execute("""
+            SELECT CASE WHEN json_valid(payload_json) THEN
+                     CASE WHEN json_type(payload_json,'$.observedAt') IN ('integer','real')
+                          THEN json_extract(payload_json,'$.observedAt') END END
+            FROM journal_items WHERE session_id=? AND epoch=? AND turn_item_id=?
+              AND root=1 AND hidden=0 AND kind='message' AND message_role='assistant'
+            ORDER BY ordinal DESC LIMIT 1""", (sid, epoch, turn)).fetchone()
+    except sqlite3.OperationalError as error:
+        if "no such column" not in str(error):
+            raise
+        return completed
+    return min(completed, timestamp(row[0]) or completed) if row else completed
+
+
 @measured("history")
 def history(log, db, sid, epoch, now, chat, provider=None):
     sent = {
@@ -228,8 +246,9 @@ def history(log, db, sid, epoch, now, chat, provider=None):
                         and item_id<>? and (turn_completed_at>=? or sequence=?) limit 1""",
                         (sid, epoch, turn, completed, sequence)).fetchone():
                     return
-                chat.latest = (turn, completed)
-                chat.completed = (now - completed) / MINUTE
+                anchor = window_start(db, sid, epoch, turn, completed, provider) if completed <= now else completed
+                chat.latest = (turn, completed, anchor)
+                chat.completed = (now - anchor) / MINUTE
             if completed > now:
                 return
             if turn in sent:
@@ -474,7 +493,10 @@ def tick(root, state, config, cli, clock, *, scheduled_ms=None, tick_ms=None):
                                 key)
             elif request and result != "sent":
                 exit_code = 2
-        reconcile_arrivals(log, db, tick_ms)
+        try:
+            reconcile_arrivals(log, db, tick_ms)
+        except sqlite3.Error:
+            print(json.dumps(dict(kind="reconcile_skipped", tick_ms=tick_ms)), file=records, flush=True)
         for a in agents["agents"]:
             if a["kind"] != "chat" or not isinstance(a.get("agent"), str) or not a["agent"]:
                 continue
@@ -501,7 +523,7 @@ def tick(root, state, config, cli, clock, *, scheduled_ms=None, tick_ms=None):
             if epoch:
                 history(log, db, sid, epoch, now, chat, a["agent"])
             start, end = WINDOWS.get(a["agent"], DEFAULT_WINDOW)
-            window_ms = chat.latest[1] if chat.latest else None
+            window_ms = chat.latest[2] if chat.latest else None
             age = chat.completed if valid else None
             in_range = age is not None and start <= age < end
             warning = None
@@ -808,6 +830,7 @@ def arrival_timing(provider, previous, started):
     return "on_time" if started - previous <= EXPIRIES.get(provider, DEFAULT_EXPIRY) else "late"
 
 
+@measured("reconcile")
 def reconcile_arrivals(log, db, now):
     rows = log.execute("""select session_id,epoch,updated_ms,op,attempted_ms,provider,previous_completed_ms
         from attempts where result in ('failed','unconfirmed') and arrived_ms is null and op is not null
@@ -1029,13 +1052,9 @@ def send(log, db, cli, a, epoch, config, clock, check, org, was_bot, previous):
     if not latest or latest != previous:
         return "changed"
     now = clock()
-    completed = latest[1] if latest else None
+    _, completed, anchor = latest
     check["send_ms"] = now
-    check["send_c"] = (
-        (now - completed) / MINUTE
-        if isinstance(completed, (float, int)) and completed > 0
-        else None
-    )
+    check["send_c"] = (now - anchor) / MINUTE
     if not safe(check["send_c"]):
         return "unsafe_c"
     if a["updatedAt"] > now:
@@ -1058,7 +1077,7 @@ def send(log, db, cli, a, epoch, config, clock, check, org, was_bot, previous):
         locked = clock()
         if locked // DAY_MS != day:
             return "day_changed"
-        if locked < now or locked - completed >= end * MINUTE:
+        if locked < now or locked - anchor >= end * MINUTE:
             return "expired"
         if log.execute(
             """select 1 from attempts where session_id=? and epoch=? and updated_ms=?
@@ -1078,7 +1097,7 @@ def send(log, db, cli, a, epoch, config, clock, check, org, was_bot, previous):
         log.execute(
             """insert into attempts(session_id,epoch,updated_ms,result,quota_day,provider,orca_only,
                                     previous_completed_ms,timing,attempted_ms)
-               values(?,?,?,'unknown',?,?,1,?,'unknown',?)""", (*key, day, provider, completed, locked),
+               values(?,?,?,'unknown',?,?,1,?,'unknown',?)""", (*key, day, provider, anchor, locked),
         )
         log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     reply = cli(
@@ -1253,7 +1272,7 @@ def absolute_path(value):
 
 
 class PatrolTiming:
-    sections = ("history", "turns", "mark", "roles", "ledger_commit", "stage1_flush")
+    sections = ("history", "turns", "mark", "roles", "ledger_commit", "stage1_flush", "reconcile")
 
     def __init__(self):
         self.cpu_start = checked_ns(time.process_time_ns())

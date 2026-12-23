@@ -9,6 +9,78 @@ from test_keeper import EPOCH, NOW, SID, TickFixture
 
 
 class ChatSend(TickFixture):
+    def assistant_clock(self, completed, observed):
+        with self.db:
+            self.db.execute("alter table journal_items add column turn_item_id")
+            self.db.execute("alter table journal_items add column ordinal")
+            self.db.execute("update journal_items set turn_completed_at=?", (completed,))
+            for ordinal, root, hidden, value in [(1, 1, 0, NOW - 70 * 60000), (2, 1, 0, observed),
+                                                  (3, 0, 0, NOW), (4, 1, 1, NOW)]:
+                payload = {} if value is None else dict(observedAt=value)
+                self.db.execute("""insert into journal_items values
+                    (?,?,?,'message','assistant',?,?,null,?,1,'turn:initial',?)""",
+                    (SID, EPOCH, str(ordinal), root, hidden, json.dumps(payload), ordinal))
+
+    def check_hook(self, seconds):
+        observed = NOW - 55 * 60000
+        completed = observed + seconds * 1000
+        self.assistant_clock(completed, observed)
+
+        def lost(*args):
+            if args[:2] == ("agent", "send"):
+                raise TimeoutError
+            return TickFixture.cli(self, *args)
+
+        self.cli = lost
+        self.tick(send=True)
+        row, = self.observations()
+        self.assertEqual(row["window_ms"], observed)
+        self.assertEqual((row["c"], row["send_c"]), (55, 55))
+        self.assertEqual(self.rows("attempts")[0]["previous_completed_ms"], observed)
+        self.assertEqual(self.rows("window_attempts")[0]["completed_ms"], completed)
+
+    def test_long_end_hook(self):
+        self.check_hook(600)
+
+    def test_shorter_end_hook(self):
+        self.check_hook(371)
+
+    def test_missing_last_observation(self):
+        self.assistant_clock(NOW - 55 * 60000, None)
+        self.tick()
+        self.assertEqual(self.observations()[-1]["c"], 55)
+
+    def test_window_policy(self):
+        self.assistant_clock(NOW - 20 * 60000, NOW - 55 * 60000)
+        for provider, age in (("codex", 20), ("antigravity", 55), ("future", 55)):
+            self.agent["agent"] = provider
+            self.tick()
+            self.assertEqual(self.observations()[-1]["c"], age)
+        with self.db:
+            self.db.execute("update journal_items set payload_json=? where ordinal=2",
+                            (json.dumps(dict(observedAt=NOW)),))
+        self.tick()
+        self.assertEqual(self.observations()[-1]["c"], 20)
+
+    def test_reconcile_error_allows_send(self):
+        self.tick()
+        with sqlite3.connect(self.state / "keeper.sqlite3") as log:
+            log.execute("""insert into attempts(session_id,epoch,updated_ms,result,op,attempted_ms)
+                values(?,?,1,'failed','op',?)""", (SID, EPOCH, NOW - 1000))
+        with self.db:
+            self.db.execute("drop table journal_events")
+
+        def lost(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                raise TimeoutError
+            return TickFixture.cli(self, *args)
+
+        self.cli = lost
+        self.tick(send=True)
+        self.assertTrue(any(args[:2] == ("agent", "send") for args in self.calls))
+        self.assertEqual(self.observations()[-2]["kind"], "reconcile_skipped")
+
     def test_retired_commands_are_rejected(self):
         for option in ("--weekly-cost", "--resume-cost=2030-01-07", "--resume-codex-cache=1",
                        "--cost-provider=codex"):
