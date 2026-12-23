@@ -186,3 +186,99 @@ class Settlement(TickFixture):
         self.now += 12 * 60 * k.MINUTE
         self.assertEqual(self.tick(), 0)
         self.assertEqual(self.rows("attempts")[0]["result"], "unconfirmed")
+
+    def test_rejected_resubmitted_before_normal_wake(self):
+        self.tick(send=True)
+        with self.db:
+            self.db.execute("insert into journal_submission_attempts values(?,?,'op',null,?,0,'rejected')",
+                            (SID, EPOCH, NOW))
+        self.tick()
+        arrived = NOW + 4 * 60 * k.MINUTE
+        self.now = arrived + 1000
+        self.resubmit(arrived)
+        self.tick()
+        row, = self.rows("attempts")
+        self.assertEqual((row["result"], row["arrived_ms"], row["arrival_source"], row["timing"]),
+                         ("failed", arrived, "journal", "late"))
+        self.assertEqual(self.rows("sends"), [])
+        original = self.cli
+
+        def normal_send(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                with self.db:
+                    self.db.execute("insert into journal_submission_attempts values(?,?,'next','msg',?,0,'accepted')",
+                                    (SID, EPOCH, self.now))
+                    self.db.execute("insert into journal_items values(?,?,'msg','message','user',1,0,null,'{}',?)",
+                                    (SID, EPOCH, self.now))
+                self.turn("normal", self.now, user="msg")
+                return dict(receipt=dict(kind="chat", orcaSessionId=SID, requestId="next",
+                                         delivery=self.delivery,
+                                         chat=dict(sessionId=SID, epoch=EPOCH, operationId="next")))
+            return original(*args)
+
+        self.cli = normal_send
+        self.check_next_window(self.now)
+        self.assertEqual([r["result"] for r in self.rows("attempts")], ["failed", "sent"])
+        self.assertEqual(len(self.rows("window_attempts")), 2)
+        self.assertEqual(len(self.rows("sends")), 1)
+
+    def resubmit(self, arrived, cards=("op",), state="accepted"):
+        with self.db:
+            self.db.execute("insert into journal_events values(?,?,2,?,?)",
+                            (SID, EPOCH, arrived, json.dumps(dict(cards=cards, submissions=["new"]))))
+            self.db.execute("insert into journal_submission_attempts values(?,?,'new','orca:new',?,0,?)",
+                            (SID, EPOCH, arrived, state))
+            self.db.execute("insert into journal_send_receipts values(?,?,'new',?)",
+                            (SID, EPOCH, json.dumps(dict(providerItemId="provider:new"))))
+            self.turn("reply", arrived + 1000, user="provider:new")
+            self.db.execute("""update journal_items set payload_json=json_set(payload_json,'$.body.startedAt',?)
+                               where item_id='turn:reply'""", (arrived,))
+
+    def test_queued_draft_resubmitted(self):
+        self.delivery = "admitted_queued"
+        self.tick(send=True)
+        self.now += 31 * k.MINUTE
+        self.resubmit(NOW + 1000)
+        self.tick()
+        row, = self.rows("attempts")
+        self.assertEqual((row["result"], row["arrived_ms"], row["arrival_source"], row["timing"]),
+                         ("unconfirmed", NOW + 1000, "journal", "on_time"))
+
+    def test_multiple_cards_do_not_identify_the_submission(self):
+        self.tick(send=True)
+        self.now += 31 * k.MINUTE
+        self.resubmit(NOW + 1000, cards=["op", "other"])
+        self.tick()
+        self.assertIsNone(self.rows("attempts")[0]["arrived_ms"])
+
+    def test_rejected_resubmission_is_not_arrival(self):
+        self.tick(send=True)
+        self.now += 31 * k.MINUTE
+        self.resubmit(NOW + 1000, state="rejected")
+        self.tick()
+        self.assertIsNone(self.rows("attempts")[0]["arrived_ms"])
+
+    def test_journal_arrival_expires_at_one_day(self):
+        self.tick(send=True)
+        self.now += k.DAY_MS
+        self.turn("old", self.now, user="orca:op")
+        with self.db:
+            self.db.execute("""update journal_items set payload_json=json_set(payload_json,'$.body.startedAt',?)
+                               where item_id='turn:old'""", (NOW + 1000,))
+        self.tick()
+        self.assertIsNone(self.rows("attempts")[0]["arrived_ms"])
+
+    def test_unconfirmed_late_turn_without_submission(self):
+        self.tick(send=True)
+        self.now += 30 * k.MINUTE
+        self.tick()
+        self.now += 60 * k.MINUTE
+        self.turn("late", self.now, user="orca:op")
+        with self.db:
+            self.db.execute("""update journal_items set payload_json=json_set(payload_json,'$.body.startedAt',?)
+                               where item_id='turn:late'""", (self.now - 1000,))
+        self.tick()
+        row, = self.rows("attempts")
+        self.assertEqual((row["result"], row["arrived_ms"], row["timing"]),
+                         ("unconfirmed", self.now - 1000, "late"))

@@ -447,6 +447,12 @@ JSONL
 
 操作 ID が一致する拒否は `failed`、受理と対応する完了 turn が確認できれば `sent`（競合時は `race`）です。照合できず送信予約（`attempted_ms`）から30分経過した場合、または同じ会話・世代で予約後に新しい turn が完了した場合は `unconfirmed` です。成功にも照会中にも数えません。次の窓は通常どおり判断し、同じ完了 turn への再送はしません。
 
+**`failed`・`unconfirmed` は届かなかったことを意味しません。** 当初の判定を追えるように `attempts.result` を残し、予約から24時間未満の巡回で到着を照合します。操作 ID に対応する Orca の turn が一つなら、その開始時刻を `arrived_ms`（Unix ミリ秒）、経路を `arrival_source=journal` として記録します。拒否された user 行だけでは到着とみなしません。
+
+到着の照合には Orca の journal だけを使います。待ち行列から別の操作 ID で再提出された場合、同じ会話・世代の `journal_events` の同一イベントで、`changes_json.cards` が元の ID 1件、`submissions` が新しい ID 1件であり、新しい提出が `accepted` のときに限り、その ID も追います。提出の入力 ID または受領記録の `providerItemId` から対応する turn を特定できなければ、到着欄は NULL のままです。
+
+前回の完了から到着までが Codex は30分以内、ほかは60分以内なら `timing=on_time`、超過なら `late`、時刻不明や逆行なら `unknown` です。到着は元の試行に記録し、送信や予約を追加しません。二重送信の停止判定は同じ更新または同じ完了 turn への再送で数えます。遅い到着と別の窓の通常送信が重なっても二重送信には数えません。
+
 日次・週次の報告では、送信を予約した UTC 日（`quota_day`）で期間を指定します。`:start_day` と `:end_day` に開始日と終了翌日を `YYYY-MM-DD` で渡します。旧台帳の未記録行（`NULL`）を除き、未確定の試行は分けて数えます。
 
 ```sql
@@ -458,7 +464,7 @@ WHERE timing IS NOT NULL
 GROUP BY timing, pending;
 ```
 
-`timing` は CLI の配送結果（`delivery`）と独立です。送信直前に確認した前回の完了（`previous_completed_ms`）から、起こしの turn の実際の開始（`startedAt`）までが Codex は30分以内、ほかは60分以内なら `on_time`、超過なら `late` です。時刻が欠ける場合や前後が逆の場合は `unknown` とします。未確定の間も `unknown` で、照合後に更新します。
+`timing` は CLI の配送結果（`delivery`）と独立です。送信直前に確認した前回の完了（`previous_completed_ms`）から、起こしの turn の実際の開始（`startedAt`、後日照合では `arrived_ms`）までが Codex は30分以内、ほかは60分以内なら `on_time`、超過なら `late` です。時刻が欠ける場合や前後が逆の場合は `unknown` とします。未確定の間も `unknown` で、照合後に更新します。
 
 入力途中の下書きや待ち行列は検出を保証できません。`--now` を付けない通常送信でも最終確認後の入力や役割変更は起き得ます。次の条件を事後にも確認し、該当すれば `send` を `false` にして台帳を残し、未確定の照会を続けます。
 

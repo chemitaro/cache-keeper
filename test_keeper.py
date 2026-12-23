@@ -89,6 +89,7 @@ class TickFixture(unittest.TestCase):
             CREATE TABLE journal_items(session_id, epoch, item_id, kind, message_role, root,
                 hidden, turn_completed_at, payload_json, sequence);
             CREATE TABLE journal_submission_attempts(session_id,epoch,message_id,item_id,submitted_at,queued,dispatch_state);
+            CREATE TABLE journal_events(session_id,epoch,sequence,saved_at,changes_json);
             CREATE TABLE journal_send_receipts(session_id,epoch,message_id,payload_json);
         """)
         self.db.execute("insert into journal_chat_state values (?,?)", (SID, EPOCH))
@@ -1086,7 +1087,7 @@ class DailyLimit(TickFixture):
         self.assertEqual([r.pop("quota_day") for r in rows], [23148] * 23)
         self.assertEqual([r.pop("orca_only") for r in rows], [0] * 23)
         for name in ("cost_ms", "cost_anchor", "cost_done_ms", "reply", "turn_started_ms", "turn_completed_ms",
-                     "previous_completed_ms", "timing"):
+                     "previous_completed_ms", "timing", "arrived_ms", "arrival_source"):
             self.assertEqual([r.pop(name) for r in rows], [None] * 23)
         self.assertEqual([r.pop("provider") for r in rows], ["claude"] * 23)
         self.assertEqual([r.pop("attempted_ms") for r in rows],

@@ -154,6 +154,7 @@ def ledger(path):
     """)
     columns = {column[1] for column in db.execute("pragma table_info(attempts)")}
     for name, kind in (("attempted_ms", "INTEGER"), ("previous_completed_ms", "INTEGER"), ("timing", "TEXT"),
+                       ("arrived_ms", "INTEGER"), ("arrival_source", "TEXT"),
                        ("reply", "TEXT"), ("turn_started_ms", "INTEGER"),
                        ("turn_completed_ms", "INTEGER"), ("orca_only", "INTEGER NOT NULL DEFAULT 0"),
                        ("quota_day", "INTEGER"), ("cost_ms", "INTEGER"),
@@ -473,6 +474,7 @@ def tick(root, state, config, cli, clock, *, scheduled_ms=None, tick_ms=None):
                                 key)
             elif request and result != "sent":
                 exit_code = 2
+        reconcile_arrivals(log, db, tick_ms)
         for a in agents["agents"]:
             if a["kind"] != "chat" or not isinstance(a.get("agent"), str) or not a["agent"]:
                 continue
@@ -796,6 +798,57 @@ def reply_class(db, sid, epoch, turn):
         return "unknown"
 
 
+def timestamp(value):
+    return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
+
+
+def arrival_timing(provider, previous, started):
+    if timestamp(previous) is None or started is None or started < previous:
+        return "unknown"
+    return "on_time" if started - previous <= EXPIRIES.get(provider, DEFAULT_EXPIRY) else "late"
+
+
+def reconcile_arrivals(log, db, now):
+    rows = log.execute("""select session_id,epoch,updated_ms,op,attempted_ms,provider,previous_completed_ms
+        from attempts where result in ('failed','unconfirmed') and arrived_ms is null and op is not null
+        and attempted_ms > ? and attempted_ms <= ?""", (now - DAY_MS, now)).fetchall()
+    for sid, epoch, updated, op, attempted, provider, previous in rows:
+        # A queued card can be submitted under a new operation ID. Only follow
+        # one-to-one changes in the same event, never proximity in time.
+        turns = db.execute("""
+            with operations(id) as (
+                select :op
+                union
+                select j.message_id from journal_events e join journal_submission_attempts j
+                  on j.session_id=e.session_id and j.epoch=e.epoch
+                 and j.message_id=json_extract(e.changes_json,'$.submissions[0]')
+                where e.session_id=:sid and e.epoch=:epoch and e.saved_at>=:attempted
+                  and json_valid(e.changes_json)
+                  and json_array_length(e.changes_json,'$.cards')=1
+                  and json_extract(e.changes_json,'$.cards[0]')=:op
+                  and json_array_length(e.changes_json,'$.submissions')=1
+                  and j.dispatch_state='accepted'
+            )
+            select json_extract(payload_json,'$.body.startedAt') from journal_items
+            where session_id=:sid and epoch=:epoch and kind='turn' and root=1 and hidden=0
+              and json_valid(payload_json) and json_extract(payload_json,'$.body.userItemId') in (
+                select 'orca:' || id from operations
+                union all
+                select item_id from journal_submission_attempts
+                where session_id=:sid and epoch=:epoch and message_id in operations
+                union all
+                select json_extract(payload_json,'$.providerItemId') from journal_send_receipts
+                where session_id=:sid and epoch=:epoch and message_id in operations and json_valid(payload_json))
+            limit 2""", dict(sid=sid, epoch=epoch, op=op, attempted=attempted)).fetchall()
+        arrived = timestamp(turns[0][0]) if len(turns) == 1 else None
+        if arrived is None or not attempted <= arrived <= now:
+            continue
+        with log:
+            log.execute("""update attempts set arrived_ms=?,arrival_source='journal',timing=?
+                where session_id=? and epoch=? and updated_ms=?""",
+                (arrived, arrival_timing(provider, previous, arrived), sid, epoch, updated))
+
+
 def settle(log, db, cli, sid, epoch, updated, request, op, delivery, clock, *, check=None, records=None):
     key = (sid, epoch, updated)
     dispatch = db.execute(
@@ -848,17 +901,12 @@ def settle(log, db, cli, sid, epoch, updated, request, op, delivery, clock, *, c
         return "unmatched"
     turn, started, completed = turns[0] if len(turns) == 1 else (None, None, None)
     category = reply_class(db, sid, epoch, turn) if result == "sent" else "unknown"
-    def timestamp(value):
-        return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
-
     provider, previous = log.execute(
         "select provider,previous_completed_ms from attempts where session_id=? and epoch=? and updated_ms=?",
         key,
     ).fetchone()
     started = timestamp(started)
-    timing = "unknown"
-    if timestamp(previous) is not None and started is not None and started >= previous:
-        timing = "on_time" if started - previous <= EXPIRIES.get(provider, DEFAULT_EXPIRY) else "late"
+    timing = arrival_timing(provider, previous, started)
     details = dict(reply=category, timing=timing, turn_started_ms=started,
                    turn_completed_ms=timestamp(completed))
     done = clock()
