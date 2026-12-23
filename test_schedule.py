@@ -382,7 +382,7 @@ class Clock(unittest.TestCase):
             self.assertEqual(k.decide(k.Chat(SID, "done", age, work=1)).action, expected)
 
 
-SECTIONS = ("history", "turns", "mark", "roles", "ledger_commit", "stage1_flush")
+SECTIONS = ("history", "turns", "mark", "roles", "ledger_commit", "stage1_flush", "reconcile")
 
 
 def expected_timing(cpu_ms, **values):
@@ -419,7 +419,7 @@ class Events(Fixture):
             self.assertEqual(log.run(300000, 301000), 350000)
         self.assertEqual(self.events(), [
             dict(event="start", scheduled_ms=300000, tick_ms=301000),
-            dict(event="finish", timing=expected_timing(3), scheduled_ms=300000, tick_ms=301000, duration_ms=5,
+            dict(event="finish", timing=expected_timing(3, reconcile=(1, 0, 0)), scheduled_ms=300000, tick_ms=301000, duration_ms=5,
                  exit_code=0, cli_calls=3, cli_ms=5, retries=0, budget_exhausted=False),
         ])
         self.run_cli.side_effect = subprocess.TimeoutExpired(["SECRET"], 15)
@@ -454,6 +454,7 @@ class Events(Fixture):
         self.run_cli.side_effect = timeout
         with patch.object(k, "load_config", return_value=ENABLED):
             timing = self.timed_run(2)
+        self.assertEqual(timing["reconcile"], dict(count=1, total_ms=1, max_ms=1))
         self.assertEqual(len(self.rows("attempts")), 1)
         for key in ("roles", "turns", "mark", "history"):
             elapsed = 5 if key == "history" else 1
@@ -473,7 +474,7 @@ class Events(Fixture):
             timing = self.timed_run(step=800_000)
         self.assertEqual(statements.count("COMMIT"), 2)
         self.assertEqual(len(self.observations()), 33)
-        self.assertEqual(timing, expected_timing(0, ledger_commit=(2, 1, 0),
+        self.assertEqual(timing, expected_timing(0, reconcile=(1, 0, 0), ledger_commit=(2, 1, 0),
                                                  roles=(33, 26, 0), stage1_flush=(33, 26, 0)))
         self.assertNotIn("SECRET", str(self.events()))
 

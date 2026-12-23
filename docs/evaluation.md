@@ -14,6 +14,7 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 |---|---|
 | `history` | 履歴の確認全体 |
 | `turns`、`mark` | 履歴のうちターンの逐次取得と判定、圧縮の印の検索。印の再照会は最初の検索と合わせて1回 |
+| `reconcile` | 過去の送信の到着照合。SQLite エラー時は `stage1.jsonl` に `kind=reconcile_skipped` を残し、送信判断を続けます。この行は判断件数から除きます。 |
 | `roles` | 役割の確認 |
 | `ledger_commit`、`stage1_flush` | 台帳の取引を確定する試行（失敗時の後始末を含む）、判断ログ1行ずつの書き出し |
 
@@ -46,7 +47,7 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 | `role` | 役割。`home`（bot の Home）、`waiting`（稼働中の直属 worker を待つ統括）、`finished`（最新の依頼が completed/failed の worker）、`open`（依頼中の worker）、`former`（元統括）、`bot`（bot の別室）、`chat`（その他） |
 | `a`、`b`、`c` | 実作業、更新、最新の完了 turn からの分。`c` は起こしの応答やまとめも含む。未来の時刻なら負 |
 | `window_clock` | 窓の判断に使った時計。全 chat で `completed`（最新の完了 turn）。旧行には `updated` もある。この項目のない行は窓の時計を更新に限っていた旧版の行 |
-| `window_ms` | `window_clock` の起点の時刻。全 chat で最新の完了 turn の時刻。分からなければ `null` |
+| `window_ms` | `window_clock` の起点の時刻。既定窓では最新の完了 turn の最後の表示対象の root assistant の `observedAt` と完了時刻の早い方。観測値がない場合と Codex は完了時刻。分からなければ `null` |
 | `window_in_range` | 更新時刻が有効で、採用した時計の経過が提供元ごとの固定窓の中か。分からなければ `false`。状態や送信の可否とは独立 |
 | `compacted` | 最後の圧縮の印が最後の実作業より新しい（まとめ後未使用）か。不明は `null` |
 | `mark_ms` | 最後の圧縮の印の時刻 |
@@ -137,7 +138,7 @@ first = None
 with open(sys.argv[1], encoding="utf-8") as f:
     for line in f:
         r = json.loads(line)
-        if r.get("kind") == "reply":
+        if r.get("kind") in ("reply", "reconcile_skipped"):
             continue
         first = first or r["tick_ms"]
         if r["tick_ms"] >= first + 7 * 86400000:
@@ -261,7 +262,7 @@ def rows(path, *keys):
                 r = json.loads(line)
             except ValueError:
                 r = None
-            if isinstance(r, dict) and r.get("kind") == "reply":
+            if isinstance(r, dict) and r.get("kind") in ("reply", "reconcile_skipped"):
                 continue
             if isinstance(r, dict) and all(type(r.get(k)) is int for k in keys):
                 good.append(r)
