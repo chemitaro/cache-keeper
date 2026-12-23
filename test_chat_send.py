@@ -3,8 +3,6 @@ import json
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timezone
-from unittest.mock import patch
 
 import keeper as k
 from test_keeper import EPOCH, NOW, SID, TickFixture
@@ -189,7 +187,7 @@ class Settlement(TickFixture):
         self.assertEqual(self.tick(), 0)
         self.assertEqual(self.rows("attempts")[0]["result"], "unconfirmed")
 
-    def test_rejected_arrives_via_receipt(self):
+    def test_rejected_resubmitted_before_normal_wake(self):
         self.tick(send=True)
         with self.db:
             self.db.execute("insert into journal_submission_attempts values(?,?,'op',null,?,0,'rejected')",
@@ -197,12 +195,7 @@ class Settlement(TickFixture):
         self.tick()
         arrived = NOW + 4 * 60 * k.MINUTE
         self.now = arrived + 1000
-        self.turn("delayed", self.now, user="provider:op")
-        with self.db:
-            self.db.execute("insert into journal_send_receipts values(?,?,'op',?)",
-                            (SID, EPOCH, json.dumps(dict(providerItemId="provider:op"))))
-            self.db.execute("""update journal_items set payload_json=json_set(payload_json,'$.body.startedAt',?)
-                               where item_id='turn:delayed'""", (arrived,))
+        self.resubmit(arrived)
         self.tick()
         row, = self.rows("attempts")
         self.assertEqual((row["result"], row["arrived_ms"], row["arrival_source"], row["timing"]),
@@ -230,24 +223,41 @@ class Settlement(TickFixture):
         self.assertEqual(len(self.rows("window_attempts")), 2)
         self.assertEqual(len(self.rows("sends")), 1)
 
-    def test_unconfirmed_transcript_before_next_attempt(self):
+    def resubmit(self, arrived, cards=("op",), state="accepted"):
+        with self.db:
+            self.db.execute("insert into journal_events values(?,?,2,?,?)",
+                            (SID, EPOCH, arrived, json.dumps(dict(cards=cards, submissions=["new"]))))
+            self.db.execute("insert into journal_submission_attempts values(?,?,'new','orca:new',?,0,?)",
+                            (SID, EPOCH, arrived, state))
+            self.db.execute("insert into journal_send_receipts values(?,?,'new',?)",
+                            (SID, EPOCH, json.dumps(dict(providerItemId="provider:new"))))
+            self.turn("reply", arrived + 1000, user="provider:new")
+            self.db.execute("""update journal_items set payload_json=json_set(payload_json,'$.body.startedAt',?)
+                               where item_id='turn:reply'""", (arrived,))
+
+    def test_queued_draft_resubmitted(self):
+        self.delivery = "admitted_queued"
         self.tick(send=True)
         self.now += 31 * k.MINUTE
-        arrived = NOW + 1000
-        with self.db:
-            self.db.execute("create table agent_session_records(session_id,record_json)")
-            record = dict(provider="claude", providerHandleChain=[dict(handle=dict(sessionId="sample"))])
-            self.db.execute("insert into agent_session_records values(?,?)", (SID, json.dumps(record)))
-        project = self.root / ".claude/projects/example"
-        project.mkdir(parents=True)
-        entry = dict(type="user", message=dict(content=k.DEFAULT_MESSAGE),
-                     timestamp=datetime.fromtimestamp(arrived / 1000, timezone.utc).isoformat())
-        (project / "sample.jsonl").write_text(json.dumps(entry) + "\n")
-        with patch.object(k.Path, "home", return_value=self.root):
-            self.tick()
+        self.resubmit(NOW + 1000)
+        self.tick()
         row, = self.rows("attempts")
         self.assertEqual((row["result"], row["arrived_ms"], row["arrival_source"], row["timing"]),
-                         ("unconfirmed", arrived, "claude", "on_time"))
+                         ("unconfirmed", NOW + 1000, "journal", "on_time"))
+
+    def test_multiple_cards_do_not_identify_the_submission(self):
+        self.tick(send=True)
+        self.now += 31 * k.MINUTE
+        self.resubmit(NOW + 1000, cards=["op", "other"])
+        self.tick()
+        self.assertIsNone(self.rows("attempts")[0]["arrived_ms"])
+
+    def test_rejected_resubmission_is_not_arrival(self):
+        self.tick(send=True)
+        self.now += 31 * k.MINUTE
+        self.resubmit(NOW + 1000, state="rejected")
+        self.tick()
+        self.assertIsNone(self.rows("attempts")[0]["arrived_ms"])
 
     def test_journal_arrival_expires_at_one_day(self):
         self.tick(send=True)

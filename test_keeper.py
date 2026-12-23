@@ -89,6 +89,7 @@ class TickFixture(unittest.TestCase):
             CREATE TABLE journal_items(session_id, epoch, item_id, kind, message_role, root,
                 hidden, turn_completed_at, payload_json, sequence);
             CREATE TABLE journal_submission_attempts(session_id,epoch,message_id,item_id,submitted_at,queued,dispatch_state);
+            CREATE TABLE journal_events(session_id,epoch,sequence,saved_at,changes_json);
             CREATE TABLE journal_send_receipts(session_id,epoch,message_id,payload_json);
         """)
         self.db.execute("insert into journal_chat_state values (?,?)", (SID, EPOCH))

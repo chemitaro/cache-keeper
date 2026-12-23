@@ -13,7 +13,6 @@ import time
 import threading
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
-from datetime import datetime
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
@@ -809,77 +808,45 @@ def arrival_timing(provider, previous, started):
     return "on_time" if started - previous <= EXPIRIES.get(provider, DEFAULT_EXPIRY) else "late"
 
 
-def claude_arrival(db, sid, attempted, end):
-    # Only a single provider session and a unique default wake are attributable.
-    try:
-        handles = db.execute("""select distinct json_extract(h.value,'$.handle.sessionId')
-            from agent_session_records s, json_each(s.record_json,'$.providerHandleChain') h
-            where s.session_id=? and json_extract(s.record_json,'$.provider')='claude'""", (sid,)).fetchall()
-        if len(handles) != 1:
-            return
-        handle = handles[0][0]
-        if not handle or not handle.replace("-", "").isalnum():
-            return
-        paths = list((Path.home() / ".claude/projects").glob(f"*/{handle}.jsonl"))
-        if len(paths) != 1:
-            return
-        matches = set()
-        with paths[0].open("rb") as stream:
-            # Bound work even for long sessions. Skip a partial first line.
-            offset = max(0, stream.seek(0, os.SEEK_END) - 1024 * 1024)
-            stream.seek(offset)
-            if offset:
-                stream.readline(1024 * 1024)
-            for line in stream.read(1024 * 1024).splitlines():
-                if b"NO_REPLY" not in line:
-                    continue
-                entry = json.loads(line)
-                if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isSidechain"):
-                    continue
-                content = entry["message"]["content"]
-                if isinstance(content, list) and len(content) == 1 and content[0].get("type") == "text":
-                    content = content[0].get("text")
-                if content == DEFAULT_MESSAGE:
-                    date = datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
-                    when = round(date.timestamp() * 1000)
-                    if date.tzinfo and attempted <= when < end:
-                        matches.add(when)
-        if len(matches) == 1:
-            return matches.pop()
-    except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError):
-        return
-
-
 def reconcile_arrivals(log, db, now):
     rows = log.execute("""select session_id,epoch,updated_ms,op,attempted_ms,provider,previous_completed_ms
-        from attempts where result in ('failed','unconfirmed') and arrived_ms is null
+        from attempts where result in ('failed','unconfirmed') and arrived_ms is null and op is not null
         and attempted_ms > ? and attempted_ms <= ?""", (now - DAY_MS, now)).fetchall()
     for sid, epoch, updated, op, attempted, provider, previous in rows:
-        # A rejected submission can have a user item even without delivery.
+        # A queued card can be submitted under a new operation ID. Only follow
+        # one-to-one changes in the same event, never proximity in time.
         turns = db.execute("""
-            select json_extract(t.payload_json,'$.body.startedAt')
-            from journal_items t
-            where t.session_id=? and t.epoch=? and t.kind='turn' and t.root=1 and t.hidden=0
-              and json_valid(t.payload_json) and json_extract(t.payload_json,'$.body.userItemId') in (
-                'orca:' || ?,
-                (select item_id from journal_submission_attempts where session_id=? and epoch=? and message_id=?),
-                (select json_extract(payload_json,'$.providerItemId') from journal_send_receipts
-                 where session_id=? and epoch=? and message_id=? and json_valid(payload_json)))
-            limit 2""", (sid, epoch, op, sid, epoch, op, sid, epoch, op)).fetchall() if op else []
+            with operations(id) as (
+                select :op
+                union
+                select j.message_id from journal_events e join journal_submission_attempts j
+                  on j.session_id=e.session_id and j.epoch=e.epoch
+                 and j.message_id=json_extract(e.changes_json,'$.submissions[0]')
+                where e.session_id=:sid and e.epoch=:epoch and e.saved_at>=:attempted
+                  and json_valid(e.changes_json)
+                  and json_array_length(e.changes_json,'$.cards')=1
+                  and json_extract(e.changes_json,'$.cards[0]')=:op
+                  and json_array_length(e.changes_json,'$.submissions')=1
+                  and j.dispatch_state='accepted'
+            )
+            select json_extract(payload_json,'$.body.startedAt') from journal_items
+            where session_id=:sid and epoch=:epoch and kind='turn' and root=1 and hidden=0
+              and json_valid(payload_json) and json_extract(payload_json,'$.body.userItemId') in (
+                select 'orca:' || id from operations
+                union all
+                select item_id from journal_submission_attempts
+                where session_id=:sid and epoch=:epoch and message_id in operations
+                union all
+                select json_extract(payload_json,'$.providerItemId') from journal_send_receipts
+                where session_id=:sid and epoch=:epoch and message_id in operations and json_valid(payload_json))
+            limit 2""", dict(sid=sid, epoch=epoch, op=op, attempted=attempted)).fetchall()
         arrived = timestamp(turns[0][0]) if len(turns) == 1 else None
-        source = "journal"
-        if not turns and provider == "claude":
-            # Never attribute a subsequent wake to this attempt by text alone.
-            following = log.execute("""select min(attempted_ms) from attempts
-                where session_id=? and attempted_ms>?""", (sid, attempted)).fetchone()[0]
-            arrived = claude_arrival(db, sid, attempted, following or now + 1)
-            source = "claude"
         if arrived is None or not attempted <= arrived <= now:
             continue
         with log:
-            log.execute("""update attempts set arrived_ms=?,arrival_source=?,timing=?
+            log.execute("""update attempts set arrived_ms=?,arrival_source='journal',timing=?
                 where session_id=? and epoch=? and updated_ms=?""",
-                (arrived, source, arrival_timing(provider, previous, arrived), sid, epoch, updated))
+                (arrived, arrival_timing(provider, previous, arrived), sid, epoch, updated))
 
 
 def settle(log, db, cli, sid, epoch, updated, request, op, delivery, clock, *, check=None, records=None):

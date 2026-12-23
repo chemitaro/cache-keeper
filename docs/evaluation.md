@@ -449,7 +449,7 @@ JSONL
 
 **`failed`・`unconfirmed` は届かなかったことを意味しません。** 当初の判定を追えるように `attempts.result` を残し、予約から24時間未満の巡回で到着を照合します。操作 ID に対応する Orca の turn が一つなら、その開始時刻を `arrived_ms`（Unix ミリ秒）、経路を `arrival_source=journal` として記録します。拒否された user 行だけでは到着とみなしません。
 
-対応する turn がない Claude の試行に限り、Orca で特定した単一セッションの会話記録（`~/.claude/projects` 配下、末尾1 MiB）も読みます。予約以降、次の予約より前に既定の定型文と完全一致する user 入力が一つなら、その時刻を使います（`arrival_source=claude`）。本文は保存しません。独自の文面や範囲外の入力はこの方法では確認できず、未検出なら到着欄は NULL のままです。
+到着の照合には Orca の journal だけを使います。待ち行列から別の操作 ID で再提出された場合、同じ会話・世代の `journal_events` の同一イベントで、`changes_json.cards` が元の ID 1件、`submissions` が新しい ID 1件であり、新しい提出が `accepted` のときに限り、その ID も追います。提出の入力 ID または受領記録の `providerItemId` から対応する turn を特定できなければ、到着欄は NULL のままです。
 
 前回の完了から到着までが Codex は30分以内、ほかは60分以内なら `timing=on_time`、超過なら `late`、時刻不明や逆行なら `unknown` です。到着は元の試行に記録し、送信や予約を追加しません。二重送信の停止判定は同じ更新または同じ完了 turn への再送で数えます。遅い到着と別の窓の通常送信が重なっても二重送信には数えません。
 
