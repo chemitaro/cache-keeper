@@ -259,7 +259,7 @@ class Observation(fixture.TickFixture):
             self.assertEqual(extras[0]["reasons"][:2], ["ineligible", "input_recent"])
 
     def test_wake_and_other_providers(self):
-        self.db.execute("insert into journal_submission_attempts values (?,?,'op','initial',?,0)",
+        self.db.execute("insert into journal_submission_attempts values (?,?,'op','initial',?,0,null)",
                         (fixture.SID, fixture.EPOCH, self.now))
         self.db.execute("""insert into journal_items values
                         (?,?,'initial','message','user',1,0,null,'{}',0)""", (fixture.SID, fixture.EPOCH))

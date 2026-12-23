@@ -103,7 +103,7 @@ class Budget(Fixture):
             if args[1] == "send":
                 self.calls.append(args)
                 self.assertEqual(self.rows("attempts")[0]["result"], "unknown")
-                self.db.execute("insert into journal_submission_attempts values (?,?,?,?,?,0)",
+                self.db.execute("insert into journal_submission_attempts values (?,?,?,?,?,0,null)",
                                 (SID, EPOCH, "op", "item", NOW))
                 self.db.execute("""insert into journal_items values
                     (?,?,'item','message','user',1,0,null,'{}',1)""", (SID, EPOCH))

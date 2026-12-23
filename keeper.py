@@ -71,6 +71,7 @@ def decide(chat, start=53, idle=180, end=59):
 
 
 MINUTE = 60000
+SETTLE_TIMEOUT_MS = 30 * MINUTE
 DAY_MS = 86400000
 DAILY_LIMIT = 24
 DEFAULT_WINDOW = (53, 59)
@@ -152,7 +153,7 @@ def ledger(path):
         PRAGMA user_version=1;
     """)
     columns = {column[1] for column in db.execute("pragma table_info(attempts)")}
-    for name, kind in (("previous_completed_ms", "INTEGER"), ("timing", "TEXT"),
+    for name, kind in (("attempted_ms", "INTEGER"), ("previous_completed_ms", "INTEGER"), ("timing", "TEXT"),
                        ("reply", "TEXT"), ("turn_started_ms", "INTEGER"),
                        ("turn_completed_ms", "INTEGER"), ("orca_only", "INTEGER NOT NULL DEFAULT 0"),
                        ("quota_day", "INTEGER"), ("cost_ms", "INTEGER"),
@@ -438,17 +439,39 @@ def tick(root, state, config, cli, clock, *, scheduled_ms=None, tick_ms=None):
             raise ValueError("incomplete")
         budget = 10
         exit_code = 0
-        pending = log.execute("""select session_id,epoch,updated_ms,request,op,delivery from attempts
-            where (result='pending' or (result='unknown' and request is not null))
-            """).fetchall()
-        for args in pending:
+        pending = log.execute("""select session_id,epoch,updated_ms,request,op,delivery,attempted_ms
+            from attempts where result in ('pending','unknown')""").fetchall()
+        for sid, epoch, updated, request, op, delivery, attempted in pending:
+            key = (sid, epoch, updated)
+            if attempted is None:
+                # Older ledgers only timestamped the decision made on the sending tick.
+                attempted = log.execute(
+                    """select min(at_ms) from decisions where session_id=? and epoch=? and updated_ms=?
+                       and result in ('pending','unknown','unmatched') and reason != 'receipt_unknown'""",
+                    key,
+                ).fetchone()[0] or tick_ms
+                with log:
+                    log.execute("update attempts set attempted_ms=? where session_id=? and epoch=? and updated_ms=?",
+                                (attempted, *key))
+            result = "unknown"
             try:
-                if args[4] is None:
-                    cli("agent", "wait", args[3], "--timeout", "1")
-                    exit_code = 2
-                elif settle(log, db, cli, *args, clock, records=records) != "sent":
-                    exit_code = 2
+                if op:
+                    result = settle(log, db, cli, *key, request, op, delivery, clock, records=records)
+                elif request:
+                    cli("agent", "wait", request, "--timeout", "1")
             except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, AttributeError):
+                pass
+            if result in ("unknown", "pending", "unmatched") and (
+                tick_ms - attempted >= SETTLE_TIMEOUT_MS or db.execute(
+                    """select 1 from journal_items where session_id=? and epoch=? and kind='turn'
+                       and root=1 and hidden=0 and turn_completed_at > ? and turn_completed_at <= ? limit 1""",
+                    (sid, epoch, attempted, tick_ms),
+                ).fetchone()
+            ):
+                with log:
+                    log.execute("update attempts set result='unconfirmed' where session_id=? and epoch=? and updated_ms=?",
+                                key)
+            elif request and result != "sent":
                 exit_code = 2
         for a in agents["agents"]:
             if a["kind"] != "chat" or not isinstance(a.get("agent"), str) or not a["agent"]:
@@ -775,6 +798,14 @@ def reply_class(db, sid, epoch, turn):
 
 def settle(log, db, cli, sid, epoch, updated, request, op, delivery, clock, *, check=None, records=None):
     key = (sid, epoch, updated)
+    dispatch = db.execute(
+        """select dispatch_state from journal_submission_attempts
+           where session_id=? and epoch=? and message_id=?""", (sid, epoch, op)
+    ).fetchone()
+    if dispatch and dispatch[0] == "rejected":
+        with log:
+            log.execute("update attempts set result='failed' where session_id=? and epoch=? and updated_ms=?", key)
+        return "failed"
     row = db.execute(
         """select j.item_id,j.submitted_at,j.queued
         from journal_submission_attempts j join journal_items i
@@ -793,20 +824,6 @@ def settle(log, db, cli, sid, epoch, updated, request, op, delivery, clock, *, c
             "insert or ignore into sends values(?,?,?,?,?)",
             (sid, epoch, item, sent, "wake"),
         )
-    reply = cli("agent", "wait", request, "--timeout", "1")
-    if (
-        reply.get("requestId") != request
-        or reply.get("orcaSessionId") != sid
-        or reply.get("status") != "done"
-    ):
-        return "pending"
-    result = (
-        "race"
-        if queued or delivery != "admitted_submitted" or reply.get("turn") != "own"
-        else "sent"
-    )
-    if reply.get("outcome") != "success":
-        result = "failed"
     turns = db.execute(
         """select t.item_id,json_extract(t.payload_json,'$.body.startedAt'),t.turn_completed_at
         from journal_items t left join journal_send_receipts r on r.session_id=t.session_id and r.epoch=t.epoch and r.message_id=?
@@ -815,6 +832,18 @@ def settle(log, db, cli, sid, epoch, updated, request, op, delivery, clock, *, c
             in (?,json_extract(r.payload_json,'$.providerItemId'))""",
         (op, sid, epoch, item),
     ).fetchall()
+    try:
+        reply = cli("agent", "wait", request, "--timeout", "1")
+    except (OSError, ValueError, KeyError):
+        reply = {}
+    done = (reply.get("requestId") == request and reply.get("orcaSessionId") == sid
+            and reply.get("status") == "done")
+    if not done and not (dispatch[0] == "accepted" and len(turns) == 1):
+        return "pending"
+    race = queued or delivery != "admitted_submitted" or (done and reply.get("turn") != "own")
+    result = "race" if race else "sent"
+    if done and reply.get("outcome") != "success":
+        result = "failed"
     if result == "sent" and len(turns) != 1:
         return "unmatched"
     turn, started, completed = turns[0] if len(turns) == 1 else (None, None, None)
@@ -1000,8 +1029,8 @@ def send(log, db, cli, a, epoch, config, clock, check, org, was_bot, previous):
             return hold
         log.execute(
             """insert into attempts(session_id,epoch,updated_ms,result,quota_day,provider,orca_only,
-                                    previous_completed_ms,timing)
-               values(?,?,?,'unknown',?,?,1,?,'unknown')""", (*key, day, provider, completed),
+                                    previous_completed_ms,timing,attempted_ms)
+               values(?,?,?,'unknown',?,?,1,?,'unknown',?)""", (*key, day, provider, completed, locked),
         )
         log.execute("insert into window_attempts values(?,?,?)", (sid, epoch, completed))
     reply = cli(

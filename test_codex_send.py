@@ -95,7 +95,7 @@ class Patrol(EvidenceFixture):
             self.assertFalse(self.rows("codex_wakes"))
             self.add_turn("q", self.now)
             with self.db:
-                self.db.execute("insert into journal_submission_attempts values (?,?,?,?,?,0)",
+                self.db.execute("insert into journal_submission_attempts values (?,?,?,?,?,0,null)",
                                 (SID, EPOCH, "op", "q", self.now))
             self.now += 200
             return dict(receipt=dict(requestId="req", kind="chat", orcaSessionId=SID,

@@ -554,11 +554,11 @@ backup=~/.config/cache-keeper/backup-<移行の日時>
 4. 「本体を更新したとき」の手順で登録し直し、送信を止めたまま観測と未確定の照会を続けます。
 5. 次の条件がすべてそろってから、設定の `send` を `true` に戻します。
    - 手順2で解除を確かめてから60分以上たった。これで切替前の最後の送信の試行からも60分以上たち、その完了は窓を外れています。
-   - 照会中の未確定（`pending` か、要求 ID の分かっている `unknown`）がない。次が `0` を表示します（既定以外の状態ディレクトリなら読み替えます）。
+   - 照会中の未確定（`pending` か `unknown`）がない。次が `0` を表示します（既定以外の状態ディレクトリなら読み替えます）。
 
      ```sh
      sqlite3 -readonly ~/.local/state/cache-keeper/keeper.sqlite3 \
-       "select count(*) from attempts where result='pending' or (result='unknown' and request is not null)"
+       "select count(*) from attempts where result in ('pending','unknown')"
      ```
 
    - 切り替えた後の観測で、`schedule.jsonl` の `finish` の `exit_code` が `0` で、`stage1.jsonl` の新しい行に、この版なら `window_clock` があり、前の版ならない。
@@ -630,7 +630,7 @@ EOF
 | `action`、`reason`、`control`、`effective` | 判断、理由、適用した制御、最終の判断 |
 | `window_clock`、`window_ms`、`window_in_range` | 窓の判断に使った時計（全 chat で `completed`、旧版には `updated` もある）、その起点の時刻、更新時刻が有効で採用した時計の経過が窓の中か。この3項目のない行は前の版の行 |
 | `in_window`、`miss` | b が窓の中か、同じ更新時刻で窓を逃したか。前の版と比べるため、Claude でも更新の時計のまま |
-| `safety`、`result` | 送信前の安全確認、結果（`observe`、`sent`、`pending` など） |
+| `safety`、`result` | 送信前の安全確認、結果（`observe`、`sent`、`pending`、`unconfirmed` など） |
 | `send_ms`、`send_c` | 送信の直前に時刻を確かめたときだけ、その時刻と c |
 | `reply`、`turn_started_ms`、`turn_completed_ms` | 応答の分類（`no_reply`、`other`、`unknown`）と応答 turn の開始・完了。台帳の `attempts` にも保存 |
 
@@ -656,7 +656,9 @@ EOF
 
 ## 未確定の送信
 
-送信の受理が確かめられないとき（`unknown`、`pending`）は再送しません。同じ世代の会話には送らず、終了値 `2` を返し、以降の巡回で照会を続けます。照会は `send` が `false` でも続きます。受理の要求 ID だけが分かっている場合は待ち、操作 ID も分かっていれば再び照合します。結果は `sent`、`unmatched`、`race`、`failed` などで台帳に残ります。
+送信結果が `unknown`、`pending` の間は同じ世代の送信を保留し、終了値 `2` を返します。`send` が `false` でも巡回ごとに照合します。操作 ID に対応する記録が `rejected` なら `failed`、`accepted` で対応する完了 turn が一つなら、待機結果が未着でも `sent`（待ち行列経由などは `race`）です。
+
+確定できないまま送信予約から30分経つか、同じ会話・世代で予約より後に新しい turn が完了すると、台帳に `unconfirmed` と記録して照会を終えます。旧台帳では送信時の判断時刻を使い、それもなければ初回の巡回から30分待ちます。`failed` と `unconfirmed` は次の窓を止めません。結果にかかわらず同じ完了 turn には再送しません。
 
 ## 試験
 
