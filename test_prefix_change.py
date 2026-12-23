@@ -200,7 +200,7 @@ class Patrol(PrefixFixture):
             sid = args[2].split(":")[1]
             with self.db:
                 self.db.execute(
-                    "insert into journal_submission_attempts values (?,?,?,?,?,0)",
+                    "insert into journal_submission_attempts values (?,?,?,?,?,0,null)",
                     (sid, EPOCH, "op", "msg", NOW),
                 )
                 self.db.execute(

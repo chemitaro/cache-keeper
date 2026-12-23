@@ -88,7 +88,7 @@ class TickFixture(unittest.TestCase):
             CREATE TABLE journal_chat_state(session_id, epoch);
             CREATE TABLE journal_items(session_id, epoch, item_id, kind, message_role, root,
                 hidden, turn_completed_at, payload_json, sequence);
-            CREATE TABLE journal_submission_attempts(session_id,epoch,message_id,item_id,submitted_at,queued);
+            CREATE TABLE journal_submission_attempts(session_id,epoch,message_id,item_id,submitted_at,queued,dispatch_state);
             CREATE TABLE journal_send_receipts(session_id,epoch,message_id,payload_json);
         """)
         self.db.execute("insert into journal_chat_state values (?,?)", (SID, EPOCH))
@@ -365,7 +365,7 @@ class Tick(TickFixture):
             if args[:2] == ("agent", "send"):
                 self.calls.append(args)
                 self.db.execute(
-                    "insert into journal_submission_attempts values (?,?,?,?,?,0)",
+                    "insert into journal_submission_attempts values (?,?,?,?,?,0,null)",
                     (SID, EPOCH, "op", "orca:op", NOW),
                 )
                 self.db.execute(
@@ -689,7 +689,7 @@ class Tick(TickFixture):
 
         self.cli = wait
         self.db.execute(
-            "insert into journal_submission_attempts values (?,?,?,?,?,1)",
+            "insert into journal_submission_attempts values (?,?,?,?,?,1,null)",
             (SID, EPOCH, "op", "orca:op", NOW),
         )
         self.db.execute(
@@ -1089,6 +1089,8 @@ class DailyLimit(TickFixture):
                      "previous_completed_ms", "timing"):
             self.assertEqual([r.pop(name) for r in rows], [None] * 23)
         self.assertEqual([r.pop("provider") for r in rows], ["claude"] * 23)
+        self.assertEqual([r.pop("attempted_ms") for r in rows],
+                         [NOW if r["result"] in ("pending", "unknown") else None for r in before])
         self.assertEqual(rows, before)
         with sqlite3.connect(self.path) as db:
             db.execute("""insert into attempts(session_id,epoch,updated_ms,result)
@@ -1461,7 +1463,7 @@ class Compatibility(TickFixture):
 
         def submission(epoch, op, item, stamp):
             self.db.execute(
-                "insert into journal_submission_attempts values(?,?,?,?,?,0)",
+                "insert into journal_submission_attempts values(?,?,?,?,?,0,null)",
                 (SID, epoch, op, item, stamp),
             )
             self.db.execute(

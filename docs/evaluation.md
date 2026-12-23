@@ -59,7 +59,7 @@ cache-keeper の判断の記録 `stage1.jsonl`、巡回の記録 `schedule.jsonl
 | `in_window` | `b` が提供元ごとの固定窓の中か。Claude でも更新の時計のままで、旧版の行と比べるために残す |
 | `miss` | 同じ更新（`session_id`・`epoch`・`updated_ms`）の前回の判断が `early` で、今回が上端以降のときだけ1度真。`early` と上端は採用した時計で決まるが、単位は更新のままなので、更新をまたいだ見逃しは数えない（後述の実効窓で数える）。初見の古い更新、窓を見た後、既に報告した窓外は `action` が `cold` |
 | `safety` | 送信前の安全確認。`ok`、`unsafe_c`（`c` が0分以上60分未満でない）、`worker_unknown`（再確認不能） |
-| `result` | 処理結果。観測だけなら `observe`。送信時は `sent`、`pending`、`unknown`、`limit` など |
+| `result` | 処理結果。観測だけなら `observe`。送信時は `sent`、`pending`、`unknown`、`failed`、`limit` など。後日の照合結果（`unconfirmed` を含む）は `attempts.result` を参照 |
 | `send_ms`、`send_c` | 送信の直前に `c` を取り直したときだけ付く、その確認時刻と `c`。実際の送信時刻は台帳の `sends` を見る |
 
 ## 圧縮候補の観測
@@ -444,6 +444,8 @@ JSONL
 ## 送信を始めた後の照合
 
 送信日ごとに `session_id`・`epoch`・`updated_ms` で `attempts` と `decisions`（と `stage1.jsonl`）を突き合わせ、操作 ID から Orca の `journal_submission_attempts.message_id` を介して `sends` の入力 ID と送信時刻を引きます。再観測を送信件数に加えません。未確定は別に数えます。
+
+操作 ID が一致する拒否は `failed`、受理と対応する完了 turn が確認できれば `sent`（競合時は `race`）です。照合できず送信予約（`attempted_ms`）から30分経過した場合、または同じ会話・世代で予約後に新しい turn が完了した場合は `unconfirmed` です。成功にも照会中にも数えません。次の窓は通常どおり判断し、同じ完了 turn への再送はしません。
 
 日次・週次の報告では、送信を予約した UTC 日（`quota_day`）で期間を指定します。`:start_day` と `:end_day` に開始日と終了翌日を `YYYY-MM-DD` で渡します。旧台帳の未記録行（`NULL`）を除き、未確定の試行は分けて数えます。
 

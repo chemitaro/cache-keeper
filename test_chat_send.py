@@ -60,7 +60,7 @@ class ChatSend(TickFixture):
                 'antigravity','pending',1)""", (SID, EPOCH, NOW - 5000))
         with self.db:
             self.db.execute("alter table journal_items add column turn_item_id")
-            self.db.execute("insert into journal_submission_attempts values(?,?,?,?,?,0)",
+            self.db.execute("insert into journal_submission_attempts values(?,?,?,?,?,0,null)",
                             (SID, EPOCH, "op", "message", NOW - 5000))
             for item, kind, role, end, body in [
                 ("message", "message", "user", None, {}),
@@ -107,3 +107,82 @@ class ChatSend(TickFixture):
         self.assertEqual(self.tick(send=True), 2)
         self.assertEqual(len(self.rows("attempts")), 1)
         self.assertEqual((self.rows("cost_weeks"), self.rows("codex_wakes")), before)
+
+
+class Settlement(TickFixture):
+    def cli(self, *args):
+        if args[:2] == ("agent", "send"):
+            self.calls.append(args)
+            if not self.delivery or len(self.rows("attempts")) > 1:
+                return {}
+            return dict(receipt=dict(kind="chat", orcaSessionId=SID, requestId="req",
+                                     delivery=self.delivery,
+                                     chat=dict(sessionId=SID, epoch=EPOCH, operationId="op")))
+        if args[:2] == ("agent", "wait"):
+            return dict(status="pending")
+        return super().cli(*args)
+
+    delivery = "admitted_submitted"
+
+    def check_next_window(self, completed):
+        self.assertEqual(sum(a[1] == "send" for a in self.calls), 1)
+        self.agent["updatedAt"] = completed
+        self.now = completed + 55 * k.MINUTE
+        self.tick(send=True, always=[SID])
+        self.agent["updatedAt"] += 1
+        self.tick(send=True, always=[SID])
+        self.assertEqual(sum(a[1] == "send" for a in self.calls), 2)
+
+    def test_rejected_without_item(self):
+        self.tick(send=True)
+        with self.db:
+            self.db.execute("insert into journal_submission_attempts values(?,?, 'op',null,?,0,'rejected')",
+                            (SID, EPOCH, NOW))
+        self.agent["updatedAt"] += 1
+        self.tick(send=True)
+        self.assertEqual(self.rows("attempts")[0]["result"], "failed")
+        self.assertEqual(self.rows()[-1]["result"], "duplicate")
+        self.turn("later", NOW + 1)
+        self.check_next_window(NOW + 1)
+
+    def test_accepted_turn_before_wait_finishes(self):
+        self.tick(send=True)
+        with self.db:
+            self.db.execute("insert into journal_submission_attempts values(?,?,'op','input',?,0,'accepted')",
+                            (SID, EPOCH, NOW))
+            self.db.execute("insert into journal_items values(?,?,'input','message','user',1,0,null,'{}',?)",
+                            (SID, EPOCH, NOW))
+        self.turn("reply", NOW + 1, user="input")
+        self.check_next_window(NOW + 1)
+        self.assertEqual(self.rows("attempts")[0]["result"], "sent")
+
+    def test_missing_queue_entry_expires(self):
+        self.delivery = "admitted_queued"
+        self.tick(send=True)
+        self.now += 30 * k.MINUTE - 1
+        self.tick()
+        self.assertEqual(self.rows()[-1]["reason"], "receipt_unknown")
+        self.now += 1
+        self.tick()
+        self.assertEqual(self.rows("attempts")[0]["result"], "unconfirmed")
+        self.turn("later", self.now)
+        self.check_next_window(self.now)
+
+    def test_unknown_without_request_superseded(self):
+        self.delivery = None
+        self.tick(send=True)
+        self.assertEqual(self.rows("attempts")[0]["result"], "unknown")
+        self.now += 1
+        self.turn("later", self.now)
+        self.tick()
+        self.assertEqual(self.rows("attempts")[0]["result"], "unconfirmed")
+        self.check_next_window(self.now)
+
+    def test_old_pending_uses_original_decision_on_first_tick(self):
+        self.delivery = "admitted_queued"
+        self.tick(send=True)
+        with sqlite3.connect(self.state / "keeper.sqlite3") as log:
+            log.execute("update attempts set attempted_ms=null")
+        self.now += 12 * 60 * k.MINUTE
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.rows("attempts")[0]["result"], "unconfirmed")
