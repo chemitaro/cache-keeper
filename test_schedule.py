@@ -736,6 +736,70 @@ class Daemon(Fixture):
         self.assertTrue(callable(handler))
         handler(signal.SIGTERM, None)
 
+    def test_disabled_survives_bad_file_then_one_reservation(self):
+        self.agent.update(agent="codex", updatedAt=self.first - 20*k.MINUTE)
+        with self.db:
+            self.db.execute("update journal_items set turn_completed_at=?", (self.agent["updatedAt"],))
+        settings = dict(send=True, always=[SID], providers={"codex": dict(
+            enabled=False, interval_minutes=1, start_minutes=18, end_minutes=30)})
+        steps = iter(range(6))
+
+        def wait(seconds):
+            minute = next(steps, None)
+            if minute is None:
+                self.stop()
+                return
+            self.wall = self.first + minute*k.MINUTE
+            if minute == 1:
+                self.config.write_text('{"send":true,"providers":')
+            elif minute == 2:
+                self.config.unlink()
+            else:
+                settings["providers"]["codex"]["enabled"] = minute >= 3
+                self.config.write_text(json.dumps(settings))
+
+        self.assertEqual(self.invoke(wait, "--config", str(self.config)), 0)
+        self.assertEqual([r["control"] for r in self.observations()[:3]], ["provider_disabled"]*3)
+        self.assertEqual([r["attempted_ms"] for r in self.rows("attempts")],
+                         [self.first + 3*k.MINUTE])
+        self.assertEqual(len(self.rows("window_attempts")), 1)
+        self.assertEqual(sum(a[1] == "send" for a in self.calls), 1)
+
+    def test_provider_minutes_and_reload(self):
+        self.first -= self.first % (10 * k.MINUTE)
+        self.wall = self.first - 1
+        self.agents = [dict(self.agent, agent=name, orcaSessionId=name)
+                       for name in ("codex", "claude", "antigravity")]
+        config = dict(providers={"codex": dict(enabled=False, interval_minutes=2),
+                                 "claude": dict(interval_minutes=3)})
+        self.config.write_text(json.dumps(config))
+        steps = iter(range(7))
+
+        def wait(seconds):
+            minute = next(steps, None)
+            if minute is None:
+                self.stop()
+                return
+            if minute == 2:
+                self.config.write_text("{")
+            if minute == 3:
+                self.config.unlink()
+            if minute == 4:
+                config["providers"]["codex"].update(enabled=True, interval_minutes=1)
+                self.config.write_text(json.dumps(config))
+            self.wall = self.first + minute * k.MINUTE
+
+        self.assertEqual(self.invoke(wait, "--config", str(self.config)), 0)
+        rows = self.observations()
+        for name, interval in (("claude", 3), ("antigravity", 5), ("codex", 2)):
+            self.assertEqual([r["scheduled_ms"] for r in rows if r["provider"] == name],
+                             [t for t in range(self.first, self.first + 7*k.MINUTE, k.MINUTE)
+                              if t % (interval*k.MINUTE) == 0 or
+                              (name == "codex" and t >= self.first + 4*k.MINUTE)])
+        self.assertEqual(sum(e["event"] == "config_error" for e in self.events()), 2)
+        self.assertEqual(sum(a == ("agent", "list") for a in self.calls),
+                         len({r["scheduled_ms"] for r in rows}))
+
     def test_wait_stop_and_release(self):
         previous = signal.getsignal(signal.SIGTERM)
 

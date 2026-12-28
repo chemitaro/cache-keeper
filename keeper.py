@@ -300,8 +300,18 @@ def safe(age):
     return age is not None and 0 <= age < 60
 
 
-def wake_enabled(provider, config):
-    return provider != "codex" or config.get("codex_wake_enabled", True) is True
+PROVIDERS = ("codex", "claude", "antigravity")
+
+
+def policy(provider, config):
+    options = config.get("providers", {}).get(provider, {})
+    start, end = WINDOWS.get(provider, DEFAULT_WINDOW)
+    return (options.get("enabled", True), options.get("interval_minutes", 5),
+            options.get("start_minutes", start), options.get("end_minutes", end))
+
+
+def due(provider, config, scheduled_ms):
+    return scheduled_ms % (policy(provider, config)[1] * MINUTE) == 0
 
 
 def controls(chat, choice, bounds):
@@ -504,6 +514,9 @@ def tick(root, state, config, cli, clock, *, scheduled_ms=None, tick_ms=None):
         for a in agents["agents"]:
             if a["kind"] != "chat" or not isinstance(a.get("agent"), str) or not a["agent"]:
                 continue
+            if scheduled_ms is not None and config.get("providers") and not due(
+                    a["agent"], config, scheduled_ms):
+                continue
             a = dict(a)
             sid = a["orcaSessionId"]
             if sid in decisions.pending:
@@ -526,7 +539,7 @@ def tick(root, state, config, cli, clock, *, scheduled_ms=None, tick_ms=None):
             chat.always = sid in config.get("always", [])
             if epoch:
                 history(log, db, sid, epoch, now, chat, a["agent"])
-            start, end = WINDOWS.get(a["agent"], DEFAULT_WINDOW)
+            enabled, _, start, end = policy(a["agent"], config)
             window_ms = chat.latest[2] if chat.latest else None
             age = chat.completed if valid else None
             in_range = age is not None and start <= age < end
@@ -586,8 +599,8 @@ def tick(root, state, config, cli, clock, *, scheduled_ms=None, tick_ms=None):
                 result = unresolved[0]
                 exit_code = 2
             control, effective = controls(window, choice, (start, end))
-            if effective == "wake" and not wake_enabled(a["agent"], config):
-                control, effective = "codex_disabled", "none"
+            if effective == "wake" and not enabled:
+                control, effective = "provider_disabled", "none"
             if problem and effective == "wake":
                 choice = Decision("none", problem)
                 effective = "none"
@@ -1014,7 +1027,8 @@ def input_hold(db, sid, epoch, now, send_ms):
 
 def send(log, db, cli, a, epoch, config, clock, check, org, was_bot, previous):
     provider = a["agent"]
-    if not wake_enabled(provider, config):
+    enabled, _, start, end = policy(provider, config)
+    if not enabled:
         return "changed"
     worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
@@ -1043,7 +1057,6 @@ def send(log, db, cli, a, epoch, config, clock, check, org, was_bot, previous):
     ):
         return "changed"
     key = (sid, epoch, a["updatedAt"])
-    start, end = WINDOWS.get(provider, DEFAULT_WINDOW)
     if was_bot and sid not in bots:
         return "role_unknown"
     chat = Chat(sid, "done", None)
@@ -1153,7 +1166,7 @@ def load_config(path):
         config.pop(key, None)
     if set(config) - {
         "send",
-        "codex_wake_enabled",
+        "providers",
         "compact_observe",
         "idle",
         "message",
@@ -1161,7 +1174,19 @@ def load_config(path):
         "exclude",
     }:
         raise ValueError
-    for key in ("send", "codex_wake_enabled", "compact_observe"):
+    providers = config.get("providers", {})
+    if not isinstance(providers, dict) or set(providers) - set(PROVIDERS):
+        raise ValueError
+    for name, options in providers.items():
+        if not isinstance(options, dict) or set(options) - {
+            "enabled", "interval_minutes", "start_minutes", "end_minutes",
+        }:
+            raise ValueError
+        enabled, interval, start, end = policy(name, config)
+        if (type(enabled) is not bool or any(type(v) is not int for v in (interval, start, end))
+                or not 1 <= start < end <= 60 or not 1 <= interval <= end - start):
+            raise ValueError
+    for key in ("send", "compact_observe"):
         if type(config.get(key, False)) is not bool:
             raise ValueError
     for key in ("always", "exclude"):
@@ -1251,26 +1276,26 @@ def response(p, args):
 INTERVAL_MS = 300_000
 
 
-def schedule(clock, sleep, run, skip, stopping):
-    due = (clock() // INTERVAL_MS + 1) * INTERVAL_MS
+def schedule(clock, sleep, run, skip, stopping, step=INTERVAL_MS):
+    due = (clock() // step + 1) * step
     while not stopping():
         now = clock()
         if now < due:
             sleep(min(1, (due - now) / 1000))
             continue
-        delayed = (now - due) // INTERVAL_MS
+        delayed = (now - due) // step
         if delayed:
             skip(due, delayed, "delayed")
-            due += delayed * INTERVAL_MS
+            due += delayed * step
             continue
         if stopping():
             break
         end = run(due, now)
-        due += INTERVAL_MS
+        due += step
         if end > due:
-            count = (end - due - 1) // INTERVAL_MS + 1
+            count = (end - due - 1) // step + 1
             skip(due, count, "overrun")
-            due += count * INTERVAL_MS
+            due += count * step
 
 
 def absolute_path(value):
@@ -1304,6 +1329,33 @@ class ScheduleLog:
         self.args = args
         self.state = state
         self.clock = clock
+        self.last_config = None
+
+    def poll(self, scheduled_ms, tick_ms):
+        # One snapshot for scheduling, candidate selection and reservation.
+        try:
+            config = load_config(self.args.config)
+        except (ValueError, OSError, RecursionError):
+            if self.last_config and self.last_config.get("providers"):
+                self.write("config_error", scheduled_ms=scheduled_ms, using_previous=True)
+                config = self.last_config
+            else:
+                if scheduled_ms % INTERVAL_MS:
+                    return self.clock()
+                return self.run(scheduled_ms, tick_ms, config=None)
+        self.last_config = config
+        if scheduled_ms % INTERVAL_MS and not any(
+                due(name, config, scheduled_ms) for name in config.get("providers", {})):
+            return self.clock()
+        return self.run(scheduled_ms, tick_ms, config=config)
+
+    def skipped_minutes(self, scheduled_ms, count, reason):
+        if self.last_config and self.last_config.get("providers"):
+            self.write("skip", scheduled_ms=scheduled_ms, count=count, reason=reason, unit="minute")
+            return
+        first = (-scheduled_ms % INTERVAL_MS) // MINUTE
+        if first < count:
+            self.skip(scheduled_ms + first * MINUTE, 1 + (count - first - 1) // 5, reason)
 
     def write(self, event, **fields):
         with (self.state / "schedule.jsonl").open("a", encoding="utf-8") as stream:
@@ -1312,7 +1364,7 @@ class ScheduleLog:
     def skip(self, scheduled_ms, count, reason):
         self.write("skip", scheduled_ms=scheduled_ms, count=count, reason=reason)
 
-    def run(self, scheduled_ms, tick_ms):
+    def run(self, scheduled_ms, tick_ms, **snapshot):
         extra = {}
         start = time.monotonic_ns()
         try:
@@ -1327,7 +1379,7 @@ class ScheduleLog:
         except Exception:
             token = timing = None
         try:
-            code = run_once(self.args, self.state, cli, self.clock, **times)
+            code = run_once(self.args, self.state, cli, self.clock, **snapshot, **times)
         finally:
             if token is not None:
                 try:
@@ -1350,10 +1402,13 @@ class ScheduleLog:
         return end
 
 
-def run_once(args, state, cli, clock, **times):
-    try:
-        config = load_config(args.config)
-    except (ValueError, OSError):
+def run_once(args, state, cli, clock, *, config=..., **times):
+    if config is ...:
+        try:
+            config = load_config(args.config)
+        except (ValueError, OSError, RecursionError):
+            config = None
+    if config is None:
         print("invalid configuration", file=sys.stderr)
         return 64
     home = Path.home()
@@ -1402,7 +1457,7 @@ def daemon(args, state):
         previous = signal.signal(signal.SIGTERM, stop)
         try:
             events = ScheduleLog(args, state, wall_ms)
-            schedule(wall_ms, time.sleep, events.run, events.skip, lambda: stopping)
+            schedule(wall_ms, time.sleep, events.poll, events.skipped_minutes, lambda: stopping, MINUTE)
         finally:
             signal.signal(signal.SIGTERM, previous)
     return 0

@@ -105,12 +105,12 @@ class ChatSend(TickFixture):
 
         self.cli = lost
         for enabled in (False, True):
-            path.write_text(json.dumps(dict(send=True, codex_wake_enabled=enabled,
+            path.write_text(json.dumps(dict(send=True, providers={"codex": {"enabled": enabled}},
                                             codex_send=not enabled, always=[SID])))
             self.tick(**k.load_config(path))
             if not enabled:
                 row = self.observations()[-1]
-                self.assertEqual((row["control"], row["effective"]), ("codex_disabled", "none"))
+                self.assertEqual((row["control"], row["effective"]), ("provider_disabled", "none"))
                 self.assertFalse(self.rows("attempts"))
                 self.assertFalse(self.rows("window_attempts"))
                 self.assertFalse(any(a[:2] == ("agent", "send") for a in self.calls))
@@ -125,19 +125,48 @@ class ChatSend(TickFixture):
             return TickFixture.cli(self, *args)
 
         self.cli = switch
-        self.tick(send=True, codex_wake_enabled=False)
+        self.tick(send=True, providers={"codex": {"enabled": False}})
         self.assertEqual(self.observations()[-1]["result"], "changed")
         self.assertFalse(self.rows("attempts"))
 
     def test_codex_switch_requires_boolean(self):
         path = self.root / "config.json"
         for value in (0, 1, None, "false"):
-            path.write_text(json.dumps(dict(codex_wake_enabled=value)))
+            path.write_text(json.dumps(dict(providers={"codex": {"enabled": value}})))
             with self.assertRaises(ValueError):
                 k.load_config(path)
 
+    def test_provider_validation(self):
+        path = self.root / "config.json"
+        for bad in ([], {"codez": {}}, {"codex": None}, {"claude": {"start": 1}},
+                    *({"codex": opts} for opts in (
+                        dict(interval_minutes=0), dict(interval_minutes=True),
+                        dict(interval_minutes=7), dict(start_minutes=0),
+                        dict(start_minutes=18.5), dict(end_minutes="24"),
+                        dict(end_minutes=61), dict(end_minutes=18)))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                path.write_text(json.dumps(dict(providers=bad)))
+                k.load_config(path)
+
+    def test_short_window_at_both_checks(self):
+        self.assistant_clock(NOW - k.MINUTE, NOW - k.MINUTE)
+        self.agent["agent"] = "codex"
+        options = dict(interval_minutes=1, start_minutes=1, end_minutes=2)
+
+        def lost(*args):
+            if args[:2] == ("agent", "send"):
+                raise TimeoutError
+            return TickFixture.cli(self, *args)
+
+        self.cli = lost
+        self.tick(send=True, providers={"codex": options})
+        self.assertEqual(len(self.rows("attempts")), 1)
+        self.now += k.MINUTE
+        self.tick(providers={"codex": options})
+        self.assertFalse(self.observations()[-1]["in_window"])
+
     def test_codex_disabled_mixed_chats(self):
-        self.check_chats(dict(codex_wake_enabled=False), ["claude", "antigravity", "dsh", "future"])
+        self.check_chats(dict(providers={"codex": {"enabled": False}}), ["claude", "antigravity", "dsh", "future"])
 
     def test_all_chats_ignore_legacy_gates(self):
         self.check_chats({}, ["claude", "codex", "antigravity", "dsh", "future"])
