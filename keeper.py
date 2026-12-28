@@ -300,6 +300,10 @@ def safe(age):
     return age is not None and 0 <= age < 60
 
 
+def wake_enabled(provider, config):
+    return provider != "codex" or config.get("codex_wake_enabled", True) is True
+
+
 def controls(chat, choice, bounds):
     start, end = bounds
     if chat.exclude:
@@ -582,6 +586,8 @@ def tick(root, state, config, cli, clock, *, scheduled_ms=None, tick_ms=None):
                 result = unresolved[0]
                 exit_code = 2
             control, effective = controls(window, choice, (start, end))
+            if effective == "wake" and not wake_enabled(a["agent"], config):
+                control, effective = "codex_disabled", "none"
             if problem and effective == "wake":
                 choice = Decision("none", problem)
                 effective = "none"
@@ -1008,6 +1014,8 @@ def input_hold(db, sid, epoch, now, send_ms):
 
 def send(log, db, cli, a, epoch, config, clock, check, org, was_bot, previous):
     provider = a["agent"]
+    if not wake_enabled(provider, config):
+        return "changed"
     worktree = a.get("worktreeId")
     sid = a["orcaSessionId"]
     try:
@@ -1145,6 +1153,7 @@ def load_config(path):
         config.pop(key, None)
     if set(config) - {
         "send",
+        "codex_wake_enabled",
         "compact_observe",
         "idle",
         "message",
@@ -1152,7 +1161,7 @@ def load_config(path):
         "exclude",
     }:
         raise ValueError
-    for key in ("send", "compact_observe"):
+    for key in ("send", "codex_wake_enabled", "compact_observe"):
         if type(config.get(key, False)) is not bool:
             raise ValueError
     for key in ("always", "exclude"):

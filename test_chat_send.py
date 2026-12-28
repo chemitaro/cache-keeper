@@ -91,7 +91,58 @@ class ChatSend(TickFixture):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("unrecognized arguments", result.stderr)
 
+    def test_codex_wake_switch(self):
+        self.assistant_clock(NOW - 20 * k.MINUTE, NOW - 55 * k.MINUTE)
+        self.agent["agent"] = "codex"
+        self.bots = [dict(name="sample", paused=False)]
+        path = self.root / "config.json"
+
+        def lost(*args):
+            if args[:2] == ("agent", "send"):
+                self.calls.append(args)
+                raise TimeoutError
+            return TickFixture.cli(self, *args)
+
+        self.cli = lost
+        for enabled in (False, True):
+            path.write_text(json.dumps(dict(send=True, codex_wake_enabled=enabled,
+                                            codex_send=not enabled, always=[SID])))
+            self.tick(**k.load_config(path))
+            if not enabled:
+                row = self.observations()[-1]
+                self.assertEqual((row["control"], row["effective"]), ("codex_disabled", "none"))
+                self.assertFalse(self.rows("attempts"))
+                self.assertFalse(self.rows("window_attempts"))
+                self.assertFalse(any(a[:2] == ("agent", "send") for a in self.calls))
+        self.assertEqual([r["provider"] for r in self.rows("attempts")], ["codex"])
+
+    def test_switch_to_codex_before_reservation(self):
+        self.assistant_clock(NOW - 20 * k.MINUTE, NOW - 55 * k.MINUTE)
+
+        def switch(*args):
+            if args == ("agent", "list") and args in self.calls:
+                self.agent["agent"] = "codex"
+            return TickFixture.cli(self, *args)
+
+        self.cli = switch
+        self.tick(send=True, codex_wake_enabled=False)
+        self.assertEqual(self.observations()[-1]["result"], "changed")
+        self.assertFalse(self.rows("attempts"))
+
+    def test_codex_switch_requires_boolean(self):
+        path = self.root / "config.json"
+        for value in (0, 1, None, "false"):
+            path.write_text(json.dumps(dict(codex_wake_enabled=value)))
+            with self.assertRaises(ValueError):
+                k.load_config(path)
+
+    def test_codex_disabled_mixed_chats(self):
+        self.check_chats(dict(codex_wake_enabled=False), ["claude", "antigravity", "dsh", "future"])
+
     def test_all_chats_ignore_legacy_gates(self):
+        self.check_chats({}, ["claude", "codex", "antigravity", "dsh", "future"])
+
+    def check_chats(self, options, expected):
         self.agents.clear()
         for provider, age in (("claude", 55), ("codex", 20), ("antigravity", 55), ("dsh", 55),
                               ("future", 55), ("terminal", 55)):
@@ -105,7 +156,7 @@ class ChatSend(TickFixture):
                                 (provider, NOW - age * 60000, SID))
         config = self.root / "config.json"
         config.write_text(json.dumps(dict(send=True, owner_log_ready=False, verified=None, start=1, end=2,
-                                          codex_send=1, prefix_recheck="old")))
+                                          codex_send=1, prefix_recheck="old", **options)))
 
         def lost(*args):
             if args[:2] == ("agent", "send"):
@@ -115,10 +166,9 @@ class ChatSend(TickFixture):
 
         self.cli = lost
         self.assertEqual(self.tick(**k.load_config(config)), 2)
-        self.assertEqual([r["provider"] for r in self.rows("attempts")],
-                         ["claude", "codex", "antigravity", "dsh", "future"])
-        self.assertEqual([a[3:] for a in self.calls if a[1] == "send"], [(k.DEFAULT_MESSAGE,)] * 5)
-        self.assertEqual([r["timing"] for r in self.rows("attempts")], ["unknown"] * 5)
+        self.assertEqual([r["provider"] for r in self.rows("attempts")], expected)
+        self.assertEqual([a[3:] for a in self.calls if a[1] == "send"], [(k.DEFAULT_MESSAGE,)] * len(expected))
+        self.assertEqual([r["timing"] for r in self.rows("attempts")], ["unknown"] * len(expected))
         self.assertFalse(self.rows("cost_weeks"))
         self.assertFalse(self.rows("codex_wakes"))
         self.assertTrue(all(r["window_clock"] == "completed" for r in self.observations()))
