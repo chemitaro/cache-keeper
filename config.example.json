@@ -1,6 +1,11 @@
 {
   "send": false,
   "compact_observe": false,
+  "providers": {
+    "codex": {"enabled": true, "interval_minutes": 5, "start_minutes": 18, "end_minutes": 24},
+    "claude": {"enabled": true, "interval_minutes": 5, "start_minutes": 53, "end_minutes": 59},
+    "antigravity": {"enabled": true, "interval_minutes": 5, "start_minutes": 53, "end_minutes": 59}
+  },
   "idle": 180,
   "message": "[見張り番] 定期連絡です。作業せず NO_REPLY だけで答えてください。",
   "always": [],
